@@ -50,8 +50,12 @@ con <- DBI::dbConnect(odbc::odbc(),
 con
 DBI::dbListTables(con, table_type = "TABLE", schema_name = "dbo")
 
-prv_es_textuur_path <-
-  "03 ESSENZIEKTE/data/PROEFVLAKKEN ES en TEXTUUR DRAINAGE.xlsx"
+prv_es_textuur_path <- file.path(
+  here::here(),
+  "03 ESSENZIEKTE",
+  "data",
+  "PROEFVLAKKEN ES en TEXTUUR DRAINAGE.xlsx"
+)
 
 sqlcodemeting <- "
 select
@@ -249,7 +253,9 @@ df_esmeting <- df_esmeting_raw |>
   left_join(tree_overview, join_by(proefvlak_nummer, boom_id)) |>
   filter(jaar <= sterftejaar | is.na(sterftejaar)) |>
   bind_rows(added_death_records) |>
-  left_join(df_proefvlak_eig, join_by(proefvlak_nummer))
+  left_join(df_proefvlak_eig, join_by(proefvlak_nummer)) |>
+  group_by(proefvlak_nummer, jaar) |>
+  mutate(essenmijt_in_plot = sum(essenmijt) > 0)
 
 
 # Pivot tabel van aantal waarnemingen
@@ -257,6 +263,7 @@ df_esmeting <- df_esmeting_raw |>
 
 df_esmeting_pivot <- df_esmeting |>
   filter(expanded == FALSE) |>
+  ungroup() |>
   summarise(aantal_bomen = n(), .by = c(proefvlak_nummer, jaar)) %>%
   mutate(jaar = as.numeric(jaar)) |>
   arrange(jaar) |>
@@ -355,15 +362,24 @@ df_essymptoomoorzaak_all <-
     by = "meting_symptoom_id"
   )
 
-saveRDS(df_esmeting, file = file.path("interim", "df_esmeting.Rds"))
-saveRDS(df_essymptoom_all, file = file.path("interim", "df_essymptoom.Rds"))
+saveRDS(df_esmeting,
+  file = file.path(here::here(), "interim", "df_esmeting.Rds")
+)
+saveRDS(df_essymptoom_all,
+  file = file.path(here::here(), "interim", "df_essymptoom.Rds")
+)
 saveRDS(df_essymptoomoorzaak_all,
   file = file.path(
+    here::here(),
     "interim",
     "df_essymptoomoorzaak.Rds"
   )
 )
-saveRDS(symptoomgraden, file = file.path("interim", "symptoomgraden.rds"))
+saveRDS(symptoomgraden, file = file.path(
+  here::here(),
+  "interim",
+  "symptoomgraden.rds"
+))
 
 
 ###########################
