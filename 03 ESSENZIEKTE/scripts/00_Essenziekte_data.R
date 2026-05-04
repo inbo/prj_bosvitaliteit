@@ -61,8 +61,7 @@ select
 , jaar = wn.Jaar
 , datum = wn.Datum
 , meting_id =  m.Id
-, boom_in_proevlak_id = m.BoomID
-, boom_id = concat(pv.ProefvlakNummer, '_', b.ID)
+, boom_in_proefvlak_id = m.BoomID
 , omtrek = m.Omtrek
 , omtrekklasse_code = ok.Code
 , omtrekklasse = ok.Beschrijving
@@ -115,7 +114,6 @@ select
   meting_symptoom_id = ms.Id
 , meting_id = MetingID
 , boom_in_proefvlak_id = b.ID
-, boom_id = concat(pv.ProefvlakNummer, '_', b.ID)
 , proefvlak_nummer = pv.ProefvlakNummer
 , aantasting_code = atp.Code
 , aantasting = atp.BeschrijvingNL
@@ -157,78 +155,13 @@ leeftijden_es <- c(">= 20 en <= 59", ">= 60", "Gemengd", "Onbekend", "NA in DB",
 
 ##############################################################################################
 
-# Lees de data in op boomniveau per jaar waarvoor een meting_id gekend is
-# 5 waarningen verdwijnen wegens ontbreken meting_id
-df_esmeting_all <-
-  DBI::dbGetQuery(con, sqlcodemeting) %>%
-  # filter(!is.na(meting_id)) |>
-  # filter(GS == TRUE) %>% # niet meer gebruiken, want teveel bomen gestorven
-  mutate(
-    jaar_c = jaar - 2014,
-    bladverliesklasse_euro = cut(bladverlies, c(0, 10, 25, 60, 99, 100),
-      include.lowest = TRUE
-    ),
-    bladverliesklasse_10 = cut(bladverlies, 0:10 * 10,
-      include.lowest = TRUE
-    ),
-    beschadigd = cut(bladverlies, c(0, 25, 100),
-      include.lowest = TRUE, label = c("ok", "beschadigd")
-    )
-  )
+# Lees proefvlakeigenschappen
+# ================================
 
-#  --> vraagje voor Geert: bomen die het laatste jaar sterven, moeten die er ook uit, of worden daar wel symptomen voor bepaald?
-
-###
-
-alle_bomen <- df_esmeting_all |>
-  group_by(proefvlak_nummer, boom_id) |>
-  summarise(
-    aantal = n(),
-    min_bladverlies = min(bladverlies, na.rm = TRUE),
-    max_bladverlies = max(bladverlies, na.rm = TRUE),
-    is_gemeenschappelijk = sum(gemeenschappelijk, na.rm = TRUE) > 0
-  )
-
-
-# een boom die geen enkel record bladverlies 100 heeft, is nog in leven
-overlevende_bomen <- df_esmeting_all %>%
-  group_by(proefvlak_nummer, boom_id) %>%
-  summarize(max_schade = max(bladverlies, na.rm = TRUE)) %>%
-  filter(max_schade < 100) |>
-  pull(boom_id)
-
-dode_bomen <- df_esmeting_all %>%
-  group_by(proefvlak_nummer, boom_id) %>%
-  summarize(max_schade = max(bladverlies, na.rm = TRUE)) %>%
-  filter(max_schade == 100) %>%
-  pull(boom_id)
-
-###
-
-df_esmeting_levend <- df_esmeting_all %>% filter(boom_id %in% overlevende_bomen)
-
-df_esmeting <- df_esmeting_all
-
-df_esmeting_pivot <- df_esmeting |>
-  summarise(aantal_bomen = n(), .by = c(proefvlak_nummer, jaar)) %>%
-  mutate(jaar = as.numeric(jaar)) |>
-  arrange(jaar) |>
-  pivot_wider(
-    id_cols = proefvlak_nummer,
-    names_from = jaar,
-    values_from = aantal_bomen,
-    values_fill = 0
-  )
-
-write_csv2(df_esmeting_pivot,
-  file = paste0(out, "aantal_bomen_proefvlak_jaar.csv")
-)
-
-# lezen proefvlakeigenschappen
 df_proefvlak_eig <- read_excel(prv_es_textuur_path) %>%
   rename(
     proefvlak_nummer = Nummer,
-    naam = Naam,
+    gebiedsnaam = Naam,
     plaats = Plaats,
     bodemserie = Bodemserie,
     textuur = Textuur,
@@ -246,14 +179,101 @@ df_proefvlak_eig <- read_excel(prv_es_textuur_path) %>%
       )
   )
 
-all(unique(df_esmeting$proefvlak_nummer) %in% df_proefvlak_eig$proefvlak_nummer)
 
-df_esmeting <- df_esmeting |>
-  left_join(df_proefvlak_eig, by = "proefvlak_nummer")
+# Lees bladverliesdata
+# ========================
 
-df_esmeting_levend <- df_esmeting_levend |>
-  left_join(df_proefvlak_eig, by = "proefvlak_nummer")
+df_esmeting_raw <-
+  DBI::dbGetQuery(con, sqlcodemeting) %>%
+  # filter(!is.na(meting_id)) |>
+  # filter(GS == TRUE) %>% # niet meer gebruiken, want teveel bomen gestorven
+  mutate(
+    boom_id = paste(proefvlak_nummer, boom_in_proefvlak_id, sep = "_"),
+    jaar_c = jaar - 2014,
+    bladverliesklasse_euro = cut(bladverlies, c(0, 10, 25, 60, 99, 100),
+      include.lowest = TRUE
+    ),
+    bladverliesklasse_10 = cut(bladverlies, 0:10 * 10,
+      include.lowest = TRUE
+    ),
+    beschadigd = cut(bladverlies, c(0, 25, 100),
+      include.lowest = TRUE, label = c("ok", "beschadigd")
+    )
+  ) |>
+  filter(
+    !is.na(bladverlies),
+    !(proefvlak_nummer == 76 & jaar >= 2023), # niet bezocht
+    !(proefvlak_nummer == 84097 & jaar == 2023), # niet bezocht
+    !(proefvlak_nummer == 861011 & jaar > 2022) # niet bezocht
+  ) |>
+  semi_join(df_proefvlak_eig, join_by(proefvlak_nummer)) # filter on known prv
 
+# overzicht bomen
+# ===============
+
+tree_overview <- df_esmeting_raw |>
+  group_by(proefvlak_nummer, boom_id) |>
+  summarise(
+    max_nnv = max(bladverlies, na.rm = TRUE),
+    sterftejaar = ifelse(any(bladverlies == 100, na.rm = TRUE),
+      min(jaar[bladverlies == 100], na.rm = TRUE),
+      NA_real_
+    ),
+    omtrek = min(omtrek, na.rm = TRUE), # alleen eerste jaar omtrekmeting
+    essenmijt = sum(essenmijt == "Aanwezig", na.rm = TRUE)
+  )
+
+# toegevoegde records
+# =====================
+
+added_death_records <- tree_overview |>
+  select(proefvlak_nummer, boom_id) |>
+  cross_join(data.frame(jaar = 2014:2025)) |>
+  left_join(
+    tree_overview,
+    join_by(proefvlak_nummer, boom_id)
+  ) |>
+  filter(jaar > sterftejaar) |>
+  mutate(
+    expanded = TRUE,
+    bladverlies = 100
+  )
+
+
+# Essentiële analyse-informatie
+# =================================
+
+df_esmeting <- df_esmeting_raw |>
+  mutate(expanded = FALSE) |>
+  select(proefvlak_nummer, boom_id, jaar, bladverlies, expanded, meting_id) |>
+  left_join(tree_overview, join_by(proefvlak_nummer, boom_id)) |>
+  filter(jaar <= sterftejaar | is.na(sterftejaar)) |>
+  bind_rows(added_death_records) |>
+  left_join(df_proefvlak_eig, join_by(proefvlak_nummer))
+
+
+# Pivot tabel van aantal waarnemingen
+# =====================================
+
+df_esmeting_pivot <- df_esmeting |>
+  filter(expanded == FALSE) |>
+  summarise(aantal_bomen = n(), .by = c(proefvlak_nummer, jaar)) %>%
+  mutate(jaar = as.numeric(jaar)) |>
+  arrange(jaar) |>
+  pivot_wider(
+    id_cols = proefvlak_nummer,
+    names_from = jaar,
+    values_from = aantal_bomen,
+    values_fill = 0
+  )
+
+write_csv2(df_esmeting_pivot,
+  file = paste0(out, "aantal_bomen_proefvlak_jaar.csv")
+)
+
+###############
+### SYMPTOMEN
+###############
 
 # Lees de symptomendata in. Voeg kerngezonde bomen toe als symptoom "00" als ze niet in DB staan
 symptomen_zonder_graad <- c("10", "11", "12", "21", "22")
@@ -261,15 +281,14 @@ symptomen_voorwaardelijk_graad <- "13"
 symptomen_voorwaardelijk_aantasting <- c("31", "32", "33", "34")
 
 df_essymptoom_all <- DBI::dbGetQuery(con, sqlcodesymptoom) |>
+  mutate(boom_id = paste(proefvlak_nummer, boom_in_proefvlak_id, sep = "_")) |>
   right_join(
-    df_esmeting_all |>
+    df_esmeting |>
       select(
-        "proefvlak_id",
         "proefvlak_nummer",
         "jaar",
         "boom_id",
-        "meting_id",
-        "gemeenschappelijk"
+        "meting_id"
       ),
     by = c("meting_id", "boom_id", "proefvlak_nummer")
   ) |>
@@ -310,11 +329,9 @@ df_essymptoom_all <- DBI::dbGetQuery(con, sqlcodesymptoom) |>
     )
   )
 
-
-df_essymptoom_levend <- df_essymptoom_all %>%
-  filter(boom_id %in% overlevende_bomen)
-
-df_essymptoom_orig <- df_essymptoom_all
+########################
+### SYMPTOOMOORZAKEN
+########################
 
 symptoomgraden <-
   DBI::dbGetQuery(
@@ -323,145 +340,62 @@ symptoomgraden <-
   ) |>
   rbind(data.frame(code = 100, beschrijving = "aanwezig"))
 
-
 # Data met enkel deze waarbij er een symptoomoorzaak is gedefinieerd
 df_essymptoomoorzaak_all <-
   DBI::dbGetQuery(con, sqlcodeorganisme) %>%
   dplyr::inner_join(
     df_essymptoom_all |>
       select(
-        "proefvlak_id",
         "proefvlak_nummer",
         "jaar",
         "boom_id",
         "meting_id",
         "meting_symptoom_id",
-        "gemeenschappelijk"
       ),
     by = "meting_symptoom_id"
   )
-# filter(GS == TRUE) # niet meer relevant door de inner join
 
-df_essymptoomoorzaak_levend <- df_essymptoomoorzaak_all |>
-  filter(boom_id %in% overlevende_bomen)
-
-df_essymptoomoorzaak <- df_essymptoomoorzaak_all
-
-############################################
-
-
-unieke_bomen <- df_esmeting %>%
-  group_by(proefvlak_nummer, boom_id) %>%
-  summarize(
-    omtrek_start = min(omtrek, na.rm = TRUE),
-    sterftejaar = min(jaar[bladverlies == 100]),
-    aantal_metingen = n()
+saveRDS(df_esmeting, file = file.path("interim", "df_esmeting.Rds"))
+saveRDS(df_essymptoom_all, file = file.path("interim", "df_essymptoom.Rds"))
+saveRDS(df_essymptoomoorzaak_all,
+  file = file.path(
+    "interim",
+    "df_essymptoomoorzaak.Rds"
   )
-
-df_esmeting <- df_esmeting %>%
-  left_join(unieke_bomen) %>%
-  mutate(gestorven = jaar > sterftejaar)
+)
+saveRDS(symptoomgraden, file = file.path("interim", "symptoomgraden.rds"))
 
 
-##############################################
+###########################
+### ILLUSTRATIEVE PLOTS
+###########################
 
-aantallen <-
-  df_esmeting_all |>
-  group_by(proefvlak_nummer) |>
-  summarize(
-    aantal_jaren = length(unique(jaar)),
-    aantal_bomen = length(unique(boom_id))
-  )
+### ruwe data
+#-------------
 
-df_es_ana <- df_esmeting_all |>
-  filter(proefvlak_nummer %in%
-    aantallen$proefvlak_nummer[aantallen$aantal_jaren >= 5]) |>
-  group_by(boom_id) |>
-  arrange(boom_id, jaar) |>
-  mutate(
-    bladverlies =
-      ifelse(lag(cumany(bladverlies == 100 & !is.na(bladverlies)), default = FALSE),
-        NA,
-        bladverlies
-      ),
-    sterftejaar = ifelse(bladverlies == 100, TRUE, FALSE)
-  ) |>
-  filter(!is.na(bladverlies)) |>
-  ungroup()
+ggplot(df_esmeting, aes(x = jaar, y = bladverlies, groups = boom_id)) +
+  geom_line(aes(color = essenmijt > 0)) +
+  facet_wrap(~proefvlak_nummer) +
+  labs(x = "jaar", y = "bladverlies(%)", color = "essenmijt")
 
-dead_cases <- df_es_ana |>
-  filter(sterftejaar) |>
-  mutate(bladverlies = 100) |>
-  group_by(proefvlak_id, proefvlak_nummer, boom_id) |>
-  reframe(data.frame(
-    proefvlak_id = .data$proefvlak_id,
-    proefvlak_nummer = .data$proefvlak_nummer,
-    boom_id = .data$boom_id,
-    jaar = .data$jaar:2025,
-    bladverlies = 100
-  ))
-
-df_es_cc <- df_es_ana |>
-  filter(bladverlies < 100) |>
-  bind_rows(dead_cases) |>
-  arrange(proefvlak_nummer, boom_id, jaar)
-
-
-
-
-
-
-
-
-
-##############################################
-
-
-# if (alleen_levende_bomen) {
-#   saveRDS(dfEsMeting, file = "data/interim/dfEsMeting_levend.Rds")
-#   saveRDS(dfEsSymptoomOrig, file = "data/interim/dfEsSymptoom_levend.Rds")
-#   saveRDS(dfEsSymptoomOorz, file = "data/interim/dfESymptoomOorz_levend.Rds")
-#   saveRDS(symptoomgraden, file = "data/interim/symptoomgraden_levend.Rds")
-#   saveRDS(unieke_bomen, file = "data/interim/unieke_bomen_levend.Rds")
-# } else {
-#   saveRDS(dfEsMeting, file = "data/interim/dfEsMeting.Rds")
-#   saveRDS(dfEsSymptoomOrig, file = "data/interim/dfEsSymptoom.Rds")
-#   saveRDS(dfEsSymptoomOorz, file = "data/interim/dfESymptoomOorz.Rds")
-#   saveRDS(symptoomgraden, file = "data/interim/symptoomgraden.Rds")
-#   saveRDS(unieke_bomen, file = "data/interim/unieke_bomen.Rds")
-# }
-
-(tot_aantal_bomen_jr <-
-  df_esmeting %>%
-  filter(jaar %in% es_jaren) %>%
-  group_by(jaar) %>%
-  summarise(tot_n_bomen = n_distinct(boom_id))) %>%
-  write_csv2(path = paste0(out, "aantal_bomen.csv"))
-tot_aantal_bomen_jr
-
-(alle_boomids_jr <-
-  df_esmeting %>%
-  filter(jaar %in% es_jaren) %>%
-  select(jaar, proefvlak_nummer, boom_id) %>%
-  arrange(proefvlak_nummer, boom_id, jaar)) %>%
-  write_csv2(path = paste0(out, "alle_boomids.csv"))
-alle_boomids_jr
-
-
-ggplot(alle_boomids_jr, aes(x = factor(jaar))) +
-  geom_bar() +
-  facet_wrap(~proefvlak_nummer)
+### gemiddelde bladverlies (boom eruit jaar na dood)
+#-----------------------------------------------------
 
 ggplot(
-  df_esmeting %>% group_by(proefvlak_nummer, jaar) %>% summarize(gem_bladverlies = mean(bladverlies)),
+  df_esmeting %>% filter(expanded == FALSE) %>% group_by(proefvlak_nummer, jaar) %>% summarize(gem_bladverlies = mean(bladverlies)),
   aes(x = jaar, y = gem_bladverlies)
 ) +
   facet_wrap(~proefvlak_nummer) +
   geom_point() +
   geom_line()
 
+### gemiddelde bladverlies (dode bomen blijven bestaan)
+#-----------------------------------------------------
+
 ggplot(
-  df_esmeting %>% filter(jaar %in% es_jaren, gestorven == FALSE) %>% group_by(proefvlak_nummer, jaar) %>% summarize(gem_bladverlies = mean(bladverlies)),
+  df_esmeting |>
+    group_by(proefvlak_nummer, jaar) |>
+    summarize(gem_bladverlies = mean(bladverlies)),
   aes(x = jaar, y = gem_bladverlies)
 ) +
   facet_wrap(~proefvlak_nummer) +

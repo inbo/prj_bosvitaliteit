@@ -50,6 +50,7 @@ output/
 outputEs_allebm/
 outputEs_levend/
 outputEs_trend/
+output_es/
 #*.png
 *.eps
 *.Rdata
