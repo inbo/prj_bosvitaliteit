@@ -1,4 +1,28 @@
+---
+title: "Eindanalyse essenziekte"
+author: "PIeter Verschelde"
+date: "2026-05-04"
+output: html_document
+---
+
+
 # Steekproef bespreking
+
+## Behouden data
+
+Voor de steekproef zijn enkel de bomen overgehouden waarvoor er meerdere metingen aanwezig zijn in proefvlakken waar er meerdere essen staan in de periode 2014 t.e.m 2025. 
+De steekproef bestaat uit:
+
+- `r length(unique(df_esmeting$boom_id))` bomen
+
+
+# Beschrijving
+
+# Modellering
+
+# Conclusie
+
+
 
 # symptomen levende bomen 2014-2023
 

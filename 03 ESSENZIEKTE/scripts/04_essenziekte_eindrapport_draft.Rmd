@@ -1,0 +1,236 @@
+---
+title: "Eindanalyse essenziekte"
+author: "PIeter Verschelde"
+date: "2026-05-04"
+output: html_document
+---
+
+# Doelstelling
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+source(file.path(here::here(), "03 ESSENZIEKTE", "scripts", "00_Essenziekte_data.R"))
+library(INBOtheme)
+five_ordinal <- c(inbo_donkerblauw,
+                  inbo_donkergroen,
+                  inbo_geel,
+                  inbo_oranje,
+                  inbo_rood)
+
+```
+
+
+# Steekproef bespreking
+
+## Steekproef beschrijving
+
+- gebaseerd op ICP forest grid
+- Voornamelijk subset van level-I meetnet
+
+## Weerhouden data
+
+Voor de steekproef zijn enkel de bomen overgehouden waarvoor er meerdere metingen aanwezig zijn in proefvlakken waar er meerdere essen staan in de periode 2014 t.e.m 2025. 
+De steekproef bestaat uit:
+
+- `r length(unique(df_esmeting$boom_id))` bomen
+- verdeeld over `r length(unique(df_esmeting$proefvlak_nummer))` proefvlakken
+- waarvan nog `r length(unique(df_esmeting$boom_id[is.na(df_esmeting$sterftejaar)]))` bomen in leven zijn in het jaar 2025 op voorwaarde ze nog bezocht geweest zijn
+
+
+```{r tbl-steekproefpunten}
+#|caption: "Steekproeflocaties"
+knitr::kable(df_proefvlak_eig |>
+               left_join(df_esmeting |>
+                           group_by(proefvlak_nummer) |>
+                           summarise(aantal_essen = n_distinct(boom_id)),
+                         join_by(proefvlak_nummer)
+               ) |> 
+               select(nummer = proefvlak_nummer,
+                      naam = gebiedsnaam,
+                      plaats,
+                      bodemserie,
+                      `aantal essen` = aantal_essen,
+                      drainage,
+                      textuur)
+             )
+
+```
+
+
+## Afgestorven essen
+
+
+```{r fig-afgestorven}
+
+df_afgestorven <- df_esmeting |> 
+  group_by(jaar) |> 
+  summarise(totaal = length(unique(boom_id)), 
+            gestorven = sum(bladverlies == 100)) |> 
+  mutate(pct = 100 * gestorven / totaal)
+
+df_afgestorven_jr <- 
+  df_esmeting |> 
+  filter(expanded == FALSE) |> 
+  group_by(jaar) |> 
+  summarise(totaal = length(unique(boom_id)), 
+            gestorven = sum(bladverlies == 100)) |> 
+  mutate(pct = 100 * gestorven / totaal)
+
+
+ggplot(df_afgestorven_jr, aes(x = jaar, y = pct)) + 
+  geom_col() + 
+  geom_text(aes(label = round(pct, 1)), vjust = -1) +
+  ylim(0,10) +
+  labs(x = "jaar", 
+       y = "percentage bomen",
+       title = "jaarlijkse sterfte")
+
+
+```
+
+```{r fig-afgestorvencum}
+
+ggplot(df_afgestorven, aes(x = jaar, y = pct)) + 
+  geom_col() + 
+  geom_text(aes(label = round(pct, 1)), vjust = -1) +
+  ylim(0,50) +
+  labs(x = "jaar", 
+       y = "percentage bomen",
+       title = "afgestorven bomen")
+
+```
+
+## Overzicht schadeklassen
+
+```{r tbl-schade}
+
+df_schade <- df_esmeting |>
+  filter(!expanded) |> 
+  group_by(jaar) |> 
+  mutate(bomen_gemeten = n()) |> 
+  group_by(jaar, bladverliesklasse_euro) |> 
+  summarise(bomen_gemeten = max(bomen_gemeten), 
+            pct = 100 * n() / max(bomen_gemeten))
+
+df_schade_pivot <- df_schade |> 
+  pivot_wider(id_cols = c(jaar, bomen_gemeten),
+              names_from = bladverliesklasse_euro,
+              values_from = pct,
+              values_fill = 0) |> 
+  mutate(beschadigd = sum(`(25,60]`, `(60,99]`, `(99,100]`))
+
+knitr::kable(df_schade_pivot, digits = 1)
+
+```
+
+```{r  fig-schadeklassen}
+
+ggplot(df_schade, aes(x  = jaar, y = pct, fill = bladverliesklasse_euro)) +
+  geom_bar(stat = "identity", position = position_fill(reverse = TRUE)) + 
+  scale_fill_manual(values =  five_ordinal) +
+  labs(x = "jaar", y = "percentage bomen", fill = "bladverlies") +
+  scale_y_continuous(labels = scales::percent)
+
+```
+
+## gemiddeld bladverlies
+
+```{r tbl-gemiddeldbladverlies}
+
+df_esmeting |> 
+  group_by(jaar) |> 
+  summarise(`gemiddeld (%)` = mean(bladverlies[!expanded], na.rm = TRUE),
+            `s.a` = sd(bladverlies[!expanded], na.rm = TRUE),
+            `mediaan` = median(bladverlies[!expanded], na.rm = TRUE),
+            `gemiddeld incl. dood` = mean(bladverlies, na.rm = TRUE)
+            ) |> 
+  knitr::kable(caption = "Gemiddeld bladverlies", digits = 1)
+
+```
+```{r fig-bladverliesevolutie}
+
+df_summaryplot <- df_esmeting |> 
+  group_by(jaar) |> 
+  summarise(aantal = n(),
+            aantal2 = sum(!expanded),
+            gem = mean(bladverlies, na.rm = TRUE),
+            se = sd(bladverlies / sqrt(aantal), na.rm = TRUE),
+            lcl = gem - 2 * se,
+            ucl = gem + 2 * se, 
+            gem2 = mean(bladverlies[!expanded], na.rm = TRUE),
+            se2 = sd(bladverlies / sqrt(aantal2), na.rm = TRUE),
+            lcl2 = gem2 - 2 * se2,
+            ucl2 = gem2 + 2 + se2)
+
+ggplot(df_summaryplot, aes(x = jaar, y = gem)) + 
+  geom_point(aes(color = "inclusief dode bomen")) + 
+  geom_errorbar(aes(ymin = lcl, ymax = ucl)) + 
+  geom_line() + 
+  geom_point(aes(y = gem2, color = "zonder dode bomen"),
+             position = position_nudge(0.1)) +
+  geom_errorbar(aes(ymin = lcl2, ymax = ucl2, color = "zonder dode bomen"),
+                position = position_nudge(0.1)) + 
+  geom_line(aes(y = gem2, color = "zonder dode bomen"),
+            position = position_nudge(0.1)) + 
+  labs(x = "jaar", y = "bladverlies (%)", color = "data") + 
+  geom_text(aes(y = 20, label = aantal2, color = "zonder dode bomen"))
+
+```
+
+
+## gemiddeld bladverlies per proefvlak
+
+```{r fig-evolutiepv}
+df_esmeting |> 
+  group_by(proefvlak_nummer, jaar) |> 
+  summarise(gem = mean(bladverlies, na.rm = TRUE)) |> 
+  ggplot() +
+  geom_line(aes(x = jaar, y = gem, color = factor(proefvlak_nummer))) +
+  scale_color_manual(values = rainbow(30))
+```
+
+
+
+
+
+
+
+
+
+
+
+
+```{r fig-aantalmetingen}
+#|fig-cap: "Aantal opgemeten bomen per proefvlak per jaar"
+df_aantal <- df_esmeting |>
+  filter(expanded == FALSE) |> 
+  group_by(proefvlak_nummer, jaar) |> 
+  summarise(aantal = n())
+
+ggplot(df_aantal, aes(x = jaar, y = aantal,)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~proefvlak_nummer) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 1))
+```
+
+
+Er is een groot aantal bomen die afsterft gedurende de loop van de steekproef, mogelijks veroorzaakt door de essenmijt. Ook de algemene gezonheidstoestand van de essen blijkt sterk achteruit te gaan in de steekproef.
+
+```{r fig-evolutie}
+#|fig-cap: "Evolutie bladverlies van alle essen per proefvlak, gekleurd op basis van het voorkomen van essenmijt op te boom"
+ggplot(df_esmeting, aes(x = jaar, y = bladverlies, groups = boom_id)) +
+  geom_line(aes(color = essenmijt > 0)) +
+  facet_wrap(~proefvlak_nummer) +
+  labs(x = "jaar", y = "bladverlies(%)", color = "essenmijt") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 1))
+
+```
+
+
+# Symptomen en symptoomoorzaken
+
+# Modellering
+
+# Conclusie
+

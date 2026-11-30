@@ -1,0 +1,348 @@
+---
+title: "Analyse Essenziekte"
+format: html
+---
+
+```{r setup}
+#| include: false 
+
+library(tidyverse)
+library(readr)
+library(INBOtheme)
+conflicted::conflicts_prefer(dplyr::filter)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+
+df_esmeting <- readr::read_csv2(file.path(here::here(),
+                                   "03 ESSENZIEKTE",
+                                   "interim",
+                                   "df_esmeting.csv")) |> 
+  mutate(bladverliesklasse_euro = 
+          dplyr::case_when(
+            bladverlies <= 10 ~ "klasse 0 (0-10%)",
+            bladverlies <= 25 ~ "klasse 1 (11-25%)",
+            bladverlies <= 60 ~ "klasse 2 (26-60%)",
+            bladverlies <= 99 ~ "klasse 3 (61-99%)",
+            bladverlies == 100 ~ "klasse 4 (100%)",
+            .default = NA_character_
+          ),
+         beschadigd = ifelse(bladverlies <= 25,
+                             "gezond", 
+                             "klasse 2-4 (beschadigd)"))
+
+
+
+df_proefvlak <- readr::read_csv2(file.path(here::here(),
+                                   "03 ESSENZIEKTE",
+                                   "interim",
+                                   "proefvlakinfo.csv")) |> 
+  dplyr::filter(Nummer %in% unique(df_esmeting$proefvlak_nummer)) |> 
+  dplyr::rename(proefvlak_nummer = Nummer) |> 
+  left_join(df_esmeting |> 
+              dplyr::select(proefvlak_nummer, boom_id) |> 
+              dplyr::distinct() |> 
+              summarise(`aantal bomen`=  n(), .by = "proefvlak_nummer"), 
+            by = "proefvlak_nummer")
+
+```
+
+
+# Inleiding
+
+Sedert 2014 worden essen systematisch bemonsterd, een groot deel komt uit de bosvitaliteisinventarisatie.
+Doordat heel veel essen afsterven, en er geen specifieke budgetten zijn om de essen systematisch op te volgen, is het meetnet afgesloten in 2025.
+
+# Data
+
+Er worden `r length(unique(df_esmeting$boom_id))` essen opgevolgd in `r length(unique(df_esmeting$proefvlak_nummer))` proefvlakken.
+
+```{r locations}
+knitr::kable(df_proefvlak |> 
+               dplyr::select(NR = proefvlak_nummer,
+                             Naam,
+                             Plaats,
+                             Naam,
+                             Bodemserie,
+                             Aantal = `aantal bomen`,
+                             Vochtgroep = Waterbeschikbaarheid, 
+                             Textuurgroep = `Textuur-gegroepeerd`
+                             ) |> 
+               dplyr::arrange(NR), 
+             caption = "Overzicht van de proefvlakken met aantal bemonsterde essen.")
+```
+
+Aantal bemonsterde bomen: 
+
+
+```{r bemonsterd}
+#| fig-cap: "Aantal bemonsterde essen per proefvlak en per jaar, gekleurd volgens het percentage levende essen."
+ggplot(df_esmeting |> 
+         summarise(aantal = n(), 
+                   pct_levend = sum(bladverlies < 100) / n() * 100,
+                   .by = c(proefvlak_nummer, jaar)),
+       aes(x = jaar, y = aantal)) +
+  facet_wrap(~proefvlak_nummer) +
+  geom_bar(stat = "identity", position = "dodge") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+  labs(x = "jaar", y = "aantal bemonsterde essen") 
+```
+
+
+
+
+# Jaarlijkse verkenning
+
+## Jaarlijkse evolutie bladverlies
+
+```{r fig-overzicht}
+#| fig-cap: "Overzicht van de jaarlijkse evolutie van het bladverlies per proefvlak en per boom, gekleurd volgens de waterbeschikbaarheid."
+ggplot(df_esmeting, 
+       aes(x = jaar,
+           y = bladverlies,
+           color = waterbeschikbaarheid,
+           groups = boom_id)) +
+  geom_line() + 
+  geom_line(data = df_esmeting |> 
+              summarise(mean_bl = mean(bladverlies), 
+                       .by = c(jaar,
+                               proefvlak_nummer,
+                               waterbeschikbaarheid)),
+            aes(x = jaar, y = mean_bl),
+            inherit.aes = FALSE, 
+            color = "green", linewidth = rel(1)) +
+  facet_wrap(~proefvlak_nummer) + 
+  ylim(0,100) +
+  labs(x = "jaar", y = "bladverlies (%)", color = "vocht")
+
+```
+
+
+```{r fig-overzicht2}
+#| fig-cap: "Overzicht van de jaarlijkse evolutie van het bladverlies per proefvlak en per boom, gekleurd volgens de waterbeschikbaarheid."
+ggplot(df_esmeting, 
+       aes(x = jaar,
+           y = bladverlies,
+           linetype = waterbeschikbaarheid,
+           color = textuurgroep,
+           groups = boom_id)) +
+  geom_line() + 
+  geom_line(data = df_esmeting |> 
+              summarise(mean_bl = mean(bladverlies), 
+                       .by = c(jaar,
+                               proefvlak_nummer,
+                               waterbeschikbaarheid)),
+            aes(x = jaar, y = mean_bl),
+            inherit.aes = FALSE, 
+            color = "green", linewidth = rel(1)) +
+  facet_wrap(~proefvlak_nummer) + 
+  ylim(0,100) +
+  labs(x = "jaar", y = "bladverlies (%)", 
+       color = "textuur", linetype  = "vocht")
+
+```
+
+
+## Jaarlijks aantal dode bomen
+
+### Cumulatief
+
+```{r fig-evolutiedodebomen}
+ggplot(df_esmeting |> 
+         mutate(dood = ifelse(bladverlies == 100,
+                              "dood",
+                              "levend")) |> 
+         summarise(pct_dood = sum(dood == "dood")/n()*100,
+                   aantal_bemonsterd = n(),
+                   .by = c("jaar")),
+       aes(x = jaar, y = pct_dood)) +
+  geom_bar(stat = "identity") + 
+  geom_text(aes(x = jaar,
+                y = pct_dood,
+                label = paste0(round(pct_dood,1),
+                               "\n(N=",
+                               aantal_bemonsterd,
+                               ")"),
+            vjust = -0.5)) +
+  ylim(0,100) + 
+  labs(x = "jaar", y = "percentage dode essen (%)")
+```
+
+
+### Jaarlijkse sterfte
+
+```{r jaarlijksesterfte}
+
+jaarlijkse_sterfte <-df_esmeting |> 
+  mutate(aantal_bomen = n(), .by = c(jaar)) |> 
+  select(proefvlak_nummer, boom_id, jaar, bladverlies, 
+         aantal_bomen, sterftejaar) |> 
+  filter(jaar == sterftejaar) |> 
+  summarise(aantal_dood = n(),
+            pct_dood = aantal_dood / max(aantal_bomen) * 100,
+            .by = "jaar") |> 
+  arrange(jaar)
+  
+ggplot(jaarlijkse_sterfte, aes(x = jaar, y = pct_dood)) +
+  geom_bar(stat = "identity") + 
+  geom_text(aes(x = jaar,
+                y = pct_dood,
+                label = paste0(round(pct_dood,1),
+                               "\n(N=",
+                               aantal_dood,
+                               ")"),
+            vjust = -0.5)) +
+  ylim(0,20) + 
+  labs(x = "jaar", y = "percentage dode essen (%)")
+
+```
+
+df_esmeting |> 
+group
+
+## Beschadigde bomen
+
+```{r tbl-beschadigd}
+#| tbl-cap: "Overzicht van bladverliesklassen en het percentage beschadigde essen per jaar."
+df_klassen <- df_esmeting |> 
+  select(jaar, bladverliesklasse_euro) |> 
+  mutate(bomen_jaar = n(), .by = c(jaar)) |>
+  group_by(jaar, bladverliesklasse_euro) |> 
+  summarise(pct = round(n() / max(bomen_jaar) * 100, 1),
+            .groups = "drop")
+
+df_klassen_pivot <- df_klassen |> 
+  pivot_wider(names_from = bladverliesklasse_euro, values_from = pct) |> 
+  mutate("klasse 2-4 (beschadigd)" = 
+           `klasse 2 (26-60%)` +
+           `klasse 3 (61-99%)` + 
+           `klasse 4 (100%)`)
+
+knitr::kable(df_klassen_pivot)
+
+```
+
+
+```{r fig-beschadigd}
+#| fig-cap: "Overzicht van bladverliesklassen en het percentage beschadigde essen per jaar."
+
+ggplot(df_klassen, aes(x = jaar, y = pct, fill = bladverliesklasse_euro)) +
+  geom_bar(stat = "identity", position = position_stack(reverse = TRUE)) +
+  labs(x = "jaar",
+       y = "percentage essen per categorie (%)", 
+       fill = "klasse") + 
+  scale_fill_manual(values = c("darkblue", "darkgreen", 
+                                "gold", "orange", "red3"))
+
+
+```
+
+## Evolutie van het bladverlies
+
+### Over alle plots heen
+
+```{r tbl-naievestatistieken}
+#! tbl-cap: "Overzicht van de gemiddelde, mediaan en standaardafwijking van het bladverlies per jaar."
+df_esmeting |> 
+  summarise("gemiddeld bladverlies (%)" = round(mean(bladverlies),1),
+            "standaardafwijking (%)" = round(sd(bladverlies),1),
+            "mediaan" = round(median(bladverlies)),
+            "aantal" = n(),
+            "standaardfout" = round(sd(bladverlies)/sqrt(n()),2),
+            .by = c(jaar)) |> 
+  arrange(jaar) |> 
+  knitr::kable()
+
+```
+
+
+```{r tbl-perproefvlak}
+#| tbl-cap: "Overzicht van het gemiddelde bladverlies per jaar en per proefvlak."
+
+df_gembladverlies_pv <- df_esmeting |> 
+  mutate(aantal_bomen =  length(unique(boom_id)),
+            .by = c(proefvlak_nummer)) |> 
+  summarise(mean_bl = mean(bladverlies), 
+            .by = c(jaar, proefvlak_nummer,
+                    plaats, gebiedsnaam, aantal_bomen)) |> 
+  arrange(jaar, proefvlak_nummer)
+
+
+knitr::kable(df_gembladverlies_pv |> 
+               select("Naam" = "gebiedsnaam",
+                      "Plaats" = "plaats", 
+                      "Proefvlaknr." = "proefvlak_nummer",
+                      "Aantal bomen" = "aantal_bomen",
+                      "jaar",
+                      "bladverlies" = "mean_bl"
+                      ) |> 
+               mutate(bladverlies = round(bladverlies, 1)) |> 
+               pivot_wider(names_from = jaar, values_from = bladverlies)
+             )
+
+```
+
+```{r fig-perproefvlak}
+#| fig-cap: "Overzicht van het gemiddelde bladverlies per jaar en per proefvlak."
+
+ggplot(df_gembladverlies_pv, 
+       aes(x = jaar, y = mean_bl, color = factor(proefvlak_nummer))) +
+  geom_line() + 
+  geom_point() +
+  labs(x = "jaar", y = "gemiddeld bladverlies (%)", color = "proefvlak") +
+  ylim(0,100) + 
+  scale_color_manual(values = rainbow(30))
+
+```
+
+
+
+```{r gembladverlies}
+
+
+
+ggplot(df_esmeting |> 
+         summarise(mean_bl = mean(bladverlies), 
+                   .by = c(jaar, proefvlak_nummer, plaats, gebiedsnaam)) |> 
+         summarise(mean_mean_bl = mean(mean_bl),
+                   se_bl = sd(mean_bl)/sqrt(n()),
+                   .by = c(jaar)),
+       aes(x = jaar, y = mean_mean_bl)) +
+  geom_line() + 
+  geom_errorbar(aes(ymin = mean_mean_bl - 2 * se_bl, 
+                    ymax = mean_mean_bl + 2 * se_bl), 
+                width = 0.2) +
+  labs(x = "jaar", y = "gemiddeld bladverlies (%)") +
+  ylim(0,100)
+
+```
+
+### Uitgesplitst volgens waterbeschikbaarheid
+
+```{r gembladverliesvocht}
+
+ggplot(df_esmeting |> 
+         summarise(mean_bl = mean(bladverlies), 
+                   .by = c(jaar, proefvlak_nummer, waterbeschikbaarheid)) |> 
+         summarise(mean_mean_bl = mean(mean_bl),
+                   se_bl = sd(mean_bl)/sqrt(n()),
+                   .by = c(jaar, waterbeschikbaarheid)),
+       aes(x = jaar, y = mean_mean_bl, color = waterbeschikbaarheid)) +
+  geom_line() + 
+  geom_errorbar(aes(ymin = mean_mean_bl - 2 * se_bl, 
+                    ymax = mean_mean_bl + 2 * se_bl), 
+                width = 0.2) +
+  labs(x = "jaar", y = "gemiddeld bladverlies (%)", color = "vocht") +
+  ylim(0,100)
+
+```
+
+
+# Statistisch model
+
+## Survival analyse
+
+## Mixed model
+
+# Conclusies
+
+Het zijn vooral de essen op natte gronden die het heel zwaar te verduren krijgen. Over het algemeen is er een duidelijke trend van toenemend bladverlies en sterfte van essen over de jaren heen. De resultaten suggereren dat verdere monitoring en mogelijk interventies nodig zijn om de populatie van essen te behouden, vooral in vochtige gebieden.
+

@@ -1,0 +1,988 @@
+---
+title: "Essenziekte in Vlaanderen (2014–2025): Synthese van Overlevings- en Trendanalyse"
+subtitle: "Methodologische revisie, discrete-tijd survivalmodellen en gecensureerde/ordbeta trendmodellen van kroonbladverlies"
+lang: nl
+embed-resources: true
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-tools: true
+    html-math-method: mathml
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| code-summary: "Laad R-pakketten en stel globale opties in"
+
+library(tidyverse)
+library(readr)
+library(survival)
+library(coxme)
+library(glmmTMB)     # >= 1.1.9 voor ordbeta()
+library(mgcv)
+library(ordinal)
+library(splines)
+library(ggeffects)
+library(DHARMa)
+library(performance)
+library(broom)
+library(broom.mixed)
+
+# Gebruik INBOtheme indien geinstalleerd, anders theme_minimal
+if (requireNamespace("INBOtheme", quietly = TRUE)) {
+  library(INBOtheme)
+} else {
+  theme_set(theme_minimal(base_size = 12))
+}
+
+conflicted::conflicts_prefer(dplyr::filter)
+conflicted::conflicts_prefer(dplyr::select)
+conflicted::conflicts_prefer(dplyr::lag)
+knitr::opts_chunk$set(fig.width = 9, fig.height = 5.5)
+```
+
+# Inleiding
+
+Sedert 2014 worden essen (*Fraxinus excelsior*) in Vlaanderen systematisch opgevolgd om de impact van het vals essenvlieskelkje (*Hymenoscyphus fraxineus*) op de kroonvitaliteit en sterfte in kaart te brengen. Een groot deel van de proefvlakken stamt uit het meetnet bosvitaliteit. Omdat een aanzienlijk deel van de essen inmiddels is afgestorven en specifieke budgetten voor verdere opvolging ontbreken, werd het meetnet in 2025 afgesloten.
+
+Dit rapport vormt een volledige synthese van de exploratieve data-analyse en de statistische modellering. De analyse valt uiteen in **twee hoofdonderdelen**:
+
+1. **Deel 1 — Overlevingsanalyse (Survivalanalyse):** Analyse van de jaarlijkse sterftekans (het bereiken van 100% bladverlies) als functie van standplaats (waterbeschikbaarheid), boomomtrek, kalenderjaar en de aanwezigheid/druk van de essenmijt (*Eriophyes fraxinivorus*), zowel voor het *totale effect* als het *directe effect* (gecorrigeerd voor voorafgaand bladverlies en stamvoetnecrose).
+2. **Deel 2 — Trendanalyse van het Bladverlies (NNV 0–100% in 5%-stappen):** Modellering van de longitudinale evolutie van het kroonbladverlies (genoteerd in stappen van 5%, plus 99% voor een afstervende kroon met een laatste levende twijg of waterscheut) en de bijbehorende Europese vitaliteitsklassen over de periode 2014–2025.
+
+# Eerste verkenning
+
+
+
+
+# Methodologische Synthese
+
+Sedert 2014 worden essen (*Fraxinus excelsior*) in Vlaanderen systematisch opgevolgd om de impact van het vals essenvlieskelkje (*Hymenoscyphus fraxineus*) op de kroonvitaliteit en sterfte in kaart te brengen. Een groot deel van de proefvlakken stamt uit het meetnet bosvitaliteit. Omdat een aanzienlijk deel van de essen inmiddels is afgestorven en specifieke budgetten voor verdere opvolging ontbreken, werd het meetnet in 2025 afgesloten.
+
+Dit rapport vormt een volledige synthese van de exploratieve data-analyse en de statistische modellering. De analyse valt uiteen in **twee hoofdonderdelen**:
+
+1. **Deel 1 — Overlevingsanalyse (Survivalanalyse):** Analyse van de jaarlijkse sterftekans (het bereiken van 100% bladverlies) als functie van standplaats (waterbeschikbaarheid), boomomtrek, kalenderjaar en de aanwezigheid/druk van de essenmijt (*Eriophyes fraxinivorus*), zowel voor het *totale effect* als het *directe effect* (gecorrigeerd voor voorafgaand bladverlies en stamvoetnecrose).
+2. **Deel 2 — Trendanalyse van het Bladverlies (NNV 0–100% in 5%-stappen):** Modellering van de longitudinale evolutie van het kroonbladverlies (genoteerd in stappen van 5%, plus 99% voor een afstervende kroon met een laatste levende twijg of waterscheut) en de bijbehorende Europese vitaliteitsklassen over de periode 2014–2025.
+
+Daarnaast bevat dit rapport een diepgaande methodologische uitwerking naar aanleiding van een terechte statistische kanttekening bij het gebruik van *Ordered Beta Regression* (`ordbeta`): hoe we zowel de 5%-afrondingsklassen als de Europese beschadigingsklassen exact kunnen modelleren als **links-, interval- en rechts-gecensureerde Beta-data** in `brms` en via een geoptimaliseerd *data-augmentation* Stan-model in `cmdstanr` (zie [brms issue #1657](https://github.com/paul-buerkner/brms/issues/1657)).
+
+## Overzicht van methodologische verbeteringen t.o.v. het oorspronkelijke script
+
+Door een grondige doorlichting van `df_esmeting.csv` en het oorspronkelijke bouwscript (`02_Essenziekte_modelbouw.R`) zijn 15 methodologische en datatechnische knelpunten geïdentificeerd en gecorrigeerd:
+
+| # | Probleem in het oorspronkelijke script | Gevolg voor de resultaten | Oplossing in deze synthese |
+|---|---|---|---|
+| 1 | **Survival: dode bomen blijven in de risk set.** Na het jaar met 100% bladverlies blijven rijen met `dood = 0` staan (415 "zombie-intervallen" op 2592 rijen = 16%). | Sterfterisico wordt fors onderschat; covariaateffecten zijn vertekend. | Enkel rijen met `bladverlies < 100` aan het begin van het interval én een geldige volgende waarneming behouden. |
+| 2 | **`essenmijt_vorigjaar` gebruikte `lead()`** i.p.v. de toestand bij aanvang van het interval. | Omgekeerde causaliteit en *complete separation*: een boom die op $t+1$ dood is (100% bladverlies), heeft op $t+1$ geen bladeren en dus per definitie 0% mijt. | Alle covariaten in de survivalanalyse worden gemeten aan het *begin* van het interval ($t$, wanneer de boom nog leeft). |
+| 3 | **Geen correctie voor kalenderjaar in de survival.** Mijtdruk was het hoogst in 2014 (17%), toen de sterfte nog < 1% per jaar bedroeg; sterfte piekt pas later (> 10%). | Naïef lijkt essenmijt sterk *beschermend* (1,3% vs. 5,4% jaarlijkse sterfte): een klassiek artefact van *confounding* door de tijdstrend. | Basislijnhazard als flexibele functie van kalenderjaar (`ns(jaar, 3)`) in alle parametrische survivalmodellen. |
+| 4 | **Ongelijke tijdsintervallen ($\Delta t = 2$ jaar)** doordat in 2024 slechts 15 van de 29 plots zijn bezocht (102 intervallen overspannen 2023 $\to$ 2025) en veel *ties* in `coxme`. | Een interval van 2 jaar heeft ruwweg dubbel zoveel kans op een sterfte-event als een interval van 1 jaar. | Discrete-tijd hazardmodel (`binomial(link = "cloglog")`) met `offset(log(dt))` als hoofdanalyse; `coxme` als gevoeligheidsanalyse. |
+| 5 | **Voorafgaand bladverlies ontbrak in het sterftemodel.** Bladverlies aan de start van het interval is de sterkste directe voorspeller van sterfte (~1% bij $\le 15\%$ vs. ~59% bij 90–99%). | Zonder bladverlies schat men enkel het *totale* effect van standplaats/mijt, zonder zicht op het mechanisme. | Twee modelreeksen: zonder voorafgaand bladverlies (*totaal effect*) en met voorafgaand bladverlies/necrose (*direct effect / mediatie*). |
+| 6 | **Trendmodel: bomen blijven na hun dood jarenlang op 100% staan** (416 post-mortem rijen in `fit1full`). | Pseudo-replicatie van een absorberende toestand; de geschatte tijdstrend wordt gedomineerd door reeds lang geleden gestorven bomen. | Primaire trendanalyse op waarnemingen t.e.m. het eerste sterftejaar (`!na_dood`), aangevuld met een populatievergelijking. |
+| 7 | **Arbitraire Beta-transformatie `0.025 + y*(0.975-0.025)`** voor waarden op de grens (0% en 100%). | Resultaten en variantieschattingen zijn sterk afhankelijk van de willekeurig gekozen grens `0.975` (`logit(0.975) = 3.66`). | Vergelijking tussen `ordbeta()`, gewone Beta op levende bomen (`bladverlies < 100`), en **interval-gecensureerde Beta-regressie** (`brms`/`cmdstanr`). |
+| 8 | **`max_essenmijt_druk` is een vertekende plot-maximumstatistiek** (slechts 29 unieke waarden, neemt toe met aantal bomen en meetjaren). | Schijnbare precisie ($N = 2848$ i.p.v. $N = 29$) en vermenging van ruimtelijke en temporele effecten. | Zuivere *within-between* opsplitsing: gemiddelde plotdruk (`druk_gem`, *tussen-plot*) + afwijking in het vorige meetjaar (`druk_afw_vorig`, *binnen-plot*) + boomstatus (`mijt_vorig`). |
+| 9 | **`coalesce(lag(mijt), mijt)` vulde het eerste jaar (2014) op met het huidige jaar.** | Vermenging van contemporane en vertraagde (lagged) effecten; modellen liepen bovendien op verschillende aantallen rijen. | Zuivere `lag()` gebruiken en alle te vergelijken trendmodellen exact op dezelfde complete-case dataset (`ana_lag`) fitten. |
+| 10 | **Overparametrisatie en perfecte collineariteit op plotniveau.** `drainagegroep == "overige"` en `textuurgroep == "overige"` zijn exact dezelfde 4 plots; alle `EU`-plots zijn `nat`. | Rank-deficiënte designmatrix en onstabiele interacties (sommige cellen bevatten slechts 1 proefvlak). | Focus op een a-priori kandidaatset met `waterbeschikbaarheid` (hydrologische synthese); drainage/textuur enkel verkennend. |
+| 11 | **Ontbrekende random slope voor tijd per proefvlak (`(0 + cjaar | proefvlak)`).** | Omdat `waterbeschikbaarheid` op plotniveau varieert, leidt het weglaten van een random plot-helling tot te smalle betrouwbaarheidsintervallen (anti-conservatieve p-waarden) voor `jaar:waterbeschikbaarheid`. | Random intercept én random slope voor jaar op proefvlakniveau toegevoegd: `(1 | proefvlak) + (0 + cjaar | proefvlak)`. |
+| 12 | **`omtrek == Inf` en scheve verdeling van omtrek.** Boom `36_589` (10 jaar gevolgd) had `Inf` door klimop; omtrek is rechts-scheef verdeeld. | Stille uitval van een volledige boom of onevenredige invloed van enkele zeer dikke bomen. | `omtrek` log-transformeren en standaardiseren (`scale(log(omtrek))`), plus gevoeligheidscheck met/zonder imputatie voor `36_589`. |
+| 13 | **Naïeve Pearson-residuen en Q-Q plots** bij een Beta-GLMM met AR(1). | Pearson-residuen zijn sterk scheef en heteroscedastisch bij begrensde proporties, wat leidt tot foutieve diagnostiek. | Simulatie-gebaseerde gekwantificeerde residuen via `DHARMa`, uitgesplitst naar jaar en waterbeschikbaarheid. |
+| 14 | **Niet-lineaire tijdstrend (`# TO DO: JAAR als smoother`).** | De toename van bladverlies (van 29% naar 63%) en het herstel op droge gronden na 2019 zijn duidelijk niet-lineair. | Natuurlijke kubische splines `ns(jaar, 3)` in `glmmTMB` én gepenaliseerde splines in `mgcv::bam` (HGAM). |
+| 15 | **Specifieke datakwaliteitskwesties (2024 mijtscore, boom `1118_11`, administratieve records).** | In 2024 is `essenmijt_aanwezig` altijd 0 of `NA`; boom `1118_11` had in 2022 plots 30% na sterfte in 2020; twee bomen (`302_202`, `36_80`) hadden `sterftejaar = 2024` zonder bezoek in 2024. | Sterftejaar consequent afleiden uit het eerste geobserveerde jaar met 100% bladverlies (`sterftejaar_obs`) en een aparte gevoeligheidsanalyse zonder 2024 uitvoeren. |
+
+---
+
+# Data-invoer, Kwaliteitscontrole en Exploratie
+
+## Inlezen en opschonen van de dataset
+
+We lezen de ruwe meetgegevens (`df_esmeting.csv`) en de proefvlakkenmerken (`proefvlakinfo.csv`) in. Daarbij leiden we het sterftejaar rechtstreeks en objectief af uit de waarnemingen (`sterftejaar_obs`: het eerste kalenderjaar waarin een boom 100% bladverlies bereikt). Bomen die al in het allereerste meetjaar 100% dood waren (`721_32`) of slechts één losse administratieve meting hebben zonder longitudinale opvolging (`416_196`, `416_213`, `214_181`) worden gedocumenteerd en uit de longitudinale modellen gehouden.
+
+```{r}
+#| label: data-cleaning
+#| code-summary: "Lees data in, corrigeer anomalieën en bereken tussen- en binnen-plot variabelen"
+
+pad_esmeting <- if (file.exists("df_esmeting.csv")) {
+  "df_esmeting.csv"
+} else if (file.exists("../interim/df_esmeting.csv")) {
+  "../interim/df_esmeting.csv"
+} else {
+  file.path(here::here(), "03 ESSENZIEKTE", "interim", "df_esmeting.csv")
+}
+
+pad_proefvlak <- if (file.exists("proefvlakinfo.csv")) {
+  "proefvlakinfo.csv"
+} else if (file.exists("../interim/proefvlakinfo.csv")) {
+  "../interim/proefvlakinfo.csv"
+} else {
+  file.path(here::here(), "03 ESSENZIEKTE", "interim", "proefvlakinfo.csv")
+}
+
+df_raw <- read_csv2(pad_esmeting, na = c("", "NA"), show_col_types = FALSE)
+
+# Mediane omtrek in proefvlak 36 (voor optionele imputatie bij boom 36_589 met klimop)
+med_omtrek_pv36 <- df_raw |>
+  filter(proefvlak_nummer == 36, is.finite(omtrek)) |>
+  pull(omtrek) |>
+  median(na.rm = TRUE)
+
+df <- df_raw |>
+  # Verwijder 4 puur administratieve/links-gecensureerde records (slechts 1 meting of al dood bij start in 2014)
+  filter(!boom_id %in% c("416_196", "416_213", "721_32", "214_181")) |>
+  transmute(
+    proefvlak_nummer = proefvlak_nummer,
+    proefvlak = factor(proefvlak_nummer),
+     gebiedsnaam = gebiedsnaam,
+    plaats = plaats,
+    boom_id = factor(boom_id),
+    jaar = as.integer(jaar),
+    bladverlies_raw = bladverlies,
+    # Indien omtrek == Inf (boom 36_589 door klimop), bewaar zowel zuivere NA als geimputeerde waarde
+    omtrek = if_else(is.finite(omtrek), omtrek, NA_real_),
+    omtrek_imp = if_else(is.finite(omtrek), omtrek, med_omtrek_pv36),
+    essenmijt_aanwezig = essenmijt_aanwezig,
+    essenmijt_druk = essenmijt_druk,
+    necrose_aanwezig = if_else(!is.na(necrose_code) & necrose_code > 0, 1L, 0L),
+    waterscheuten_aanwezig = if_else(!is.na(waterscheuten_code) & waterscheuten_code > 0, 1L, 0L),
+    waterbeschikbaarheid = factor(waterbeschikbaarheid, levels = c("droog", "nat")),
+    drainagegroep = factor(drainagegroep, levels = c("abcd", "efghi", "overige")),
+    textuurgroep = factor(textuurgroep, levels = c("ALG", "EU", "SP", "overige"))
+  ) |>
+  arrange(boom_id, jaar) |>
+  group_by(boom_id) |>
+  mutate(
+    # Eerste jaar waarin een boom 100% bladverlies bereikt:
+    sterftejaar_obs = if (any(bladverlies_raw == 100)) as.numeric(min(jaar[bladverlies_raw == 100])) else NA_real_,
+    na_dood = !is.na(sterftejaar_obs) & jaar > sterftejaar_obs,
+    # Corrigeer administratieve 30%-tikfout na sterfte bij boom 1118_11 in 2022:
+    bladverlies = if_else(na_dood, 100L, as.integer(bladverlies_raw)),
+    # Boomniveau mijt en necrose in het vorige meetjaar van dezelfde boom:
+    mijt_vorig = lag(essenmijt_aanwezig),
+    necrose_vorig = lag(necrose_aanwezig)
+  ) |>
+  ungroup() |>
+  mutate(
+    bladverliesklasse_euro = case_when(
+      bladverlies <= 10 ~ "klasse 0 (0-10%)",
+      bladverlies <= 25 ~ "klasse 1 (11-25%)",
+      bladverlies <= 60 ~ "klasse 2 (26-60%)",
+      bladverlies <= 99 ~ "klasse 3 (61-99%)",
+      bladverlies == 100 ~ "klasse 4 (100%)"
+    ),
+    bladverliesklasse_ord = factor(
+      bladverliesklasse_euro,
+      levels = c("klasse 0 (0-10%)", "klasse 1 (11-25%)", "klasse 2 (26-60%)",
+                 "klasse 3 (61-99%)", "klasse 4 (100%)"),
+      ordered = TRUE
+    )
+  )
+
+# Plotniveau mijtdruk: splitsing in tussen-plot (gemiddelde) en binnen-plot (afwijking vorig jaar)
+plot_jaar <- df |>
+  group_by(proefvlak, jaar) |>
+  summarise(
+    druk = if (all(is.na(essenmijt_druk))) NA_real_ else mean(essenmijt_druk, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(proefvlak, jaar) |>
+  group_by(proefvlak) |>
+  mutate(
+    druk_gem = mean(druk, na.rm = TRUE),        # Tussen-plot component (ruimte)
+    druk_vorig = lag(druk),                     # Vorige bezochte meetjaar
+    druk_afw_vorig = druk_vorig - druk_gem      # Binnen-plot component (tijd)
+  ) |>
+  ungroup()
+
+df <- df |> left_join(plot_jaar, by = c("proefvlak", "jaar"))
+```
+
+## Samenvattend overzicht en proefvlakstructuur
+
+```{r}
+#| label: tbl-overzicht-data
+#| tbl-cap: "Kerngetallen van de opgeschoonde longitudinale dataset."
+#| code-summary: "Genereer overzichtstabel van bomen, proefvlakken en sterfte"
+
+df |>
+  summarise(
+    `Unieke bomen` = n_distinct(boom_id),
+    `Unieke proefvlakken` = n_distinct(proefvlak),
+    `Totaal boommetingen` = n(),
+    `Metingen t.e.m. sterftejaar` = sum(!na_dood),
+    `Post-mortem metingen (na sterftejaar)` = sum(na_dood),
+    `Aantal gestorven bomen` = n_distinct(boom_id[!is.na(sterftejaar_obs)]),
+    `Metingen zonder exacte omtrek (Inf)` = sum(is.na(omtrek))
+  ) |>
+  knitr::kable()
+```
+
+Wanneer we de verdeling van de bodemkenmerken op proefvlakniveau ($N = 29$) bekijken (@tbl-plot-structuur), zien we waarom we niet simpelweg `waterbeschikbaarheid`, `drainagegroep` én `textuurgroep` samen met al hun interacties in één model mogen stoppen: de categorie `overige` valt bij drainage en textuur voor **100% samen** (exact dezelfde 4 proefvlakken), en bij `EU` (klei/zware leem) komen uitsluitend natte proefvlakken voor.
+
+```{r}
+#| label: tbl-plot-structuur
+#| tbl-cap: "Verdeling van de 29 proefvlakken over waterbeschikbaarheid, drainagegroep en textuurgroep."
+#| code-summary: "Tel aantal proefvlakken en bomen per combinatie van bodemkenmerken"
+
+df |>
+  distinct(proefvlak, waterbeschikbaarheid, drainagegroep, textuurgroep) |>
+  count(waterbeschikbaarheid, drainagegroep, textuurgroep, name = "Aantal_proefvlakken") |>
+  knitr::kable()
+```
+
+## Exploratieve visualisatie van sterfte en bladverlies
+
+```{r}
+#| label: fig-exploratie-jaarlijks
+#| fig-cap: "Links: Cumulatief percentage dode essen (100% bladverlies) en jaarlijkse nieuwe sterfte. Rechts: Verdeling over de 5 Europese bladverliesklassen."
+#| code-summary: "Plot jaarlijkse sterfte en Europese bladverliesklassen"
+
+df_klassen <- df |>
+  mutate(bomen_jaar = n(), .by = jaar) |>
+  summarise(pct = n() / max(bomen_jaar) * 100, .by = c(jaar, bladverliesklasse_ord))
+
+ggplot(df_klassen, aes(x = jaar, y = pct, fill = bladverliesklasse_ord)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  scale_x_continuous(breaks = 2014:2025) +
+  scale_fill_manual(values = c("darkblue", "darkgreen", "gold", "orange", "red3")) +
+  labs(
+    title = "Evolutie van de Europese bladverliesklassen bij essen (2014–2025)",
+    subtitle = "Inclusief reeds afgestorven bomen (klasse 4 = 100%) in de opvolgingsproefvlakken",
+    x = "Jaar", y = "Percentage essen per categorie (%)", fill = "Europese klasse"
+  )
+```
+
+```{r}
+#| label: tbl-markov-transitie
+#| tbl-cap: "Jaarlijkse transitiematrix (%) tussen de Europese bladverliesklassen (rij = klasse in jaar t, kolom = klasse in volgend meetjaar)."
+#| code-summary: "Bereken jaarlijkse overgangskansen tussen de 5 vitaliteitsklassen"
+
+df |>
+  group_by(boom_id) |>
+  arrange(jaar) |>
+  mutate(volgende_klasse = lead(bladverliesklasse_ord)) |>
+  ungroup() |>
+  filter(!is.na(volgende_klasse)) |>
+  count(Huidige_klasse = bladverliesklasse_ord, Volgende_klasse = volgende_klasse) |>
+  group_by(Huidige_klasse) |>
+  mutate(pct = round(n / sum(n) * 100, 1)) |>
+  ungroup() |>
+  select(-n) |>
+  pivot_wider(names_from = Volgende_klasse, values_from = pct, values_fill = 0) |>
+  knitr::kable()
+```
+
+De jaarlijkse Markov-transitiematrix (@tbl-markov-transitie) laat zien dat sterfte een sterk drempelproces is: vanuit klasse 0, 1 en 2 ($\le 60\%$ bladverlies) sterft jaarlijks slechts **0,8% tot 2,6%** rechtstreeks af, terwijl vanuit **klasse 3 (61–99% bladverlies)** maar liefst **24,0% per jaar** overgaat naar volledige sterfte (klasse 4).
+
+---
+
+# Deel 1: Overlevingsanalyse (Survivalanalyse)
+
+## Rationale voor de keuze van het survivalmodel en de modelselectie
+
+Bij het modelleren van de boomsterfte (het moment waarop een es voor het eerst 100% bladverlies bereikt) staan we voor vier specifieke eigenschappen van deze bosvitaliteitsdata:
+
+1. **Discrete en ongelijke tijdsintervallen ($\Delta t = 1$ of $2$ jaar):** De bomen worden niet continu per dag opgevolgd, maar éénmaal per zomer beoordeeld. Bovendien werden in 2024 slechts 15 van de 29 proefvlakken bezocht, waardoor voor de overige 14 proefvlakken een interval van $\Delta t = 2$ jaar ontstaat (2023 $\to$ 2025). Een klassiek Cox-model op kalenderjaren heeft daardoor extreem veel *tied event times* (108 sterftegevallen verdeeld over slechts 11 meetjaren).
+2. **Exacte wiskundige koppeling via het Discrete-Tijd Complementary Log-Log (`cloglog`) model:** Wanneer een onderliggend continu proportioneel hazardproces met hazard $\lambda_i(t) = \lambda_0(t) \exp(\mathbf{x}_i^\top \boldsymbol{\beta})$ over een interval $[t, t + \Delta t)$ wordt geïntegreerd, geldt voor de kans op sterfte $p_{it}$ in dat interval:
+   $$\text{cloglog}(p_{it}) = \ln\big(-\ln(1 - p_{it})\big) = \alpha(t) + \ln(\Delta t) + \mathbf{x}_{it}^\top \boldsymbol{\beta}$$
+   Door in `glmmTMB` een binomiaal model met `link = "cloglog"` en een `offset(log(dt))` te schatten, zijn de geëxponentieerde coëfficiënten $\exp(\boldsymbol{\beta})$ **exacte Hazard Ratios (HR)** in continue tijd, en wordt het 2-jaarsinterval (2023–2025) wiskundig exact gecorrigeerd. We rapporteren het klassieke `coxme`-model daarnaast als gevoeligheidsanalyse.
+3. **Noodzaak van kalenderjaar in de basislijnhazard (`ns(jaar, 3)`):** Zoals we in @fig-surv-confounding laten zien, piekte de aanwezigheid van essenmijt in 2014 (ca. 17% van de bomen), toen de sterfte nog verwaarloosbaar was (< 1%). In latere jaren daalde de mijtscore (mede doordat kronen ijler werden en minder bloeiden), terwijl de sterfte opliep tot > 10% per jaar. Zonder kalenderjaar in het model treedt er ernstige *confounding by time* op en lijkt essenmijt schijnbaar "beschermend".
+4. **Strategie voor modelselectie (Totaal effect vs. Mediatie / Direct effect):**
+   * In plaats van blind stapsgewijs variabelen te schrappen (*stepwise deletion*), toetsen we een reeks vooraf gedefinieerde, biologisch betekenisvolle hypotheses op exact dezelfde complete-case risicoset (`surv_cc`).
+   * We starten met het **Basis-standplaatsmodel (`fit_s0`)**: niet-lineaire basislijnhazard `ns(jaar, 3)`, gestandaardiseerde log-omtrek (`omtrek_s`), `waterbeschikbaarheid` en een random proefvlak-intercept `(1 | proefvlak)`.
+   * Vervolgens toetsen we via Likelihood Ratio Tests (`anova()`) en `AIC` of het toevoegen van essenmijt op boomniveau (`fit_s1`) of op proefvlakniveau (opgesplitst in tussen-plot `druk_gem` en binnen-plot `druk_afw`, `fit_s2`) de modelpassing verbetert.
+   * Tot slot voegen we in `fit_s3` de **huidige kroonconditie (`bv_logit`) en stamvoetnecrose (`necrose_aanwezig`)** toe. Omdat bladverlies een *mediator* is op het causale pad naar sterfte, laat de vergelijking tussen `fit_s1` en `fit_s3` zien welk deel van het standplaats- en mijteffect via voorafgaande kroonaftakeling verloopt.
+
+## Opbouw van de risicoset en illustratie van tijdsconfounding
+
+```{r}
+#| label: surv-data-prep
+#| code-summary: "Construeer de zuivere risicoset (enkel levende bomen aan de start van elk interval)"
+
+surv <- df |>
+  arrange(boom_id, jaar) |>
+  group_by(boom_id) |>
+  mutate(
+    jaar_volgend = lead(jaar),
+    bv_volgend   = lead(bladverlies)
+  ) |>
+  ungroup() |>
+  # Kritieke correctie: enkel bomen die aan het begin van het interval nog leven!
+  filter(bladverlies < 100, !is.na(jaar_volgend)) |>
+  mutate(
+    dood     = as.integer(bv_volgend == 100),
+    dt       = jaar_volgend - jaar,
+    log_dt   = log(dt),
+    omtrek_s = as.numeric(scale(log(omtrek_imp))),
+    bv_logit = qlogis(pmin(0.99, pmax(0.01, bladverlies / 100))),
+    druk_afw = essenmijt_druk - druk_gem
+  )
+
+# Gemeenschappelijke complete-case dataset zodat alle AIC- en LRT-vergelijkingen geldig zijn:
+surv_cc <- surv |>
+  drop_na(dood, essenmijt_aanwezig, essenmijt_druk, omtrek_s, waterbeschikbaarheid)
+
+tibble(
+  Dataset = c("Volledige risicoset (surv)", "Complete cases voor mijt & omtrek (surv_cc)"),
+  Risico_intervallen = c(nrow(surv), nrow(surv_cc)),
+  Sterfte_events = c(sum(surv$dood), sum(surv_cc$dood)),
+  Unieke_bomen = c(n_distinct(surv$boom_id), n_distinct(surv_cc$boom_id))
+) |> knitr::kable(caption = "Omvang van de risicoset voor de overlevingsanalyse.")
+```
+
+```{r}
+#| label: fig-surv-confounding
+#| fig-cap: "Tegengesteld verloop in de tijd: de fractie bomen met essenmijt was het hoogst aan het begin van de meetreeks (2014), terwijl de jaarlijkse sterftekans toen nog minimaal was."
+#| code-summary: "Visualiseer waarom een model zonder kalenderjaar tot vertekende mijt-effecten leidt"
+
+surv |>
+  group_by(jaar) |>
+  summarise(
+    `Jaarlijkse sterftekans` = mean(dood),
+    `Fractie bomen met essenmijt` = mean(essenmijt_aanwezig, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  pivot_longer(-jaar, names_to = " Reeks", values_to = "Aandeel") |>
+  ggplot(aes(x = jaar, y = Aandeel * 100, colour = ` Reeks`)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(breaks = 2014:2024) +
+  labs(
+    title = "Waarom correctie voor kalenderjaar essentieel is in de survivalanalyse",
+    x = "Startjaar van het interval", y = "Percentage (%)", colour = NULL
+  ) +
+  theme(legend.position = "bottom")
+```
+
+## Kaplan-Meier overlevingscurves naar waterbeschikbaarheid
+
+```{r}
+#| label: fig-km-water
+#| fig-cap: "Kaplan-Meier overlevingscurve (met 95%-BI) uitgesplitst naar waterbeschikbaarheid."
+#| code-summary: "Bereken en plot niet-parametrische Kaplan-Meier curves"
+
+km_water <- survfit(Surv(jaar - 2014, jaar_volgend - 2014, dood) ~ waterbeschikbaarheid, data = surv)
+
+broom::tidy(km_water) |>
+  mutate(
+    jaar = time + 2014,
+    waterbeschikbaarheid = str_remove(strata, "waterbeschikbaarheid=")
+  ) |>
+  ggplot(aes(x = jaar, y = estimate * 100, color = waterbeschikbaarheid, fill = waterbeschikbaarheid)) +
+  geom_ribbon(aes(ymin = conf.low * 100, ymax = conf.high * 100), alpha = 0.2, color = NA) +
+  geom_step(linewidth = 1.2) +
+  scale_x_continuous(breaks = 2014:2025) +
+  scale_y_continuous(limits = c(0, 100)) +
+  scale_color_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  scale_fill_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  labs(
+    title = "Kaplan-Meier overlevingscurve van essen (2014–2025)",
+    subtitle = "Sterfte gedefinieerd als het bereiken van 100% bladverlies",
+    x = "Jaar", y = "Overlevingskans (%)",
+    color = "Waterbeschikbaarheid", fill = "Waterbeschikbaarheid"
+  ) +
+  theme(legend.position = "bottom")
+```
+
+## Modelselectie en resultaten: Discrete-tijd hazardmodellen (`cloglog`) en `coxme`
+
+```{r}
+#| label: surv-modellen-fit
+#| code-summary: "Schatten van de kandidaat-survivalmodellen (fit_s0 t.e.m. fit_s3 en Cox gevoeligheidsmodel)"
+
+f_surv_basis <- dood ~ ns(jaar, 3) + omtrek_s + waterbeschikbaarheid +
+  offset(log_dt) + (1 | proefvlak)
+
+# Model S0: Enkel basislijnhazard (tijd), boomomtrek en waterbeschikbaarheid
+fit_s0 <- glmmTMB(f_surv_basis, family = binomial(link = "cloglog"), data = surv_cc)
+
+# Model S1: + Essenmijt op boomniveau aan het begin van het interval (Totaal effect)
+fit_s1 <- glmmTMB(update(f_surv_basis, . ~ . + essenmijt_aanwezig),
+                  family = binomial(link = "cloglog"), data = surv_cc)
+
+# Model S2: + Essenmijtdruk op plotniveau (opgesplitst in binnen- en tussen-plot)
+fit_s2 <- glmmTMB(update(f_surv_basis, . ~ . + druk_afw + druk_gem),
+                  family = binomial(link = "cloglog"), data = surv_cc)
+
+# Model S3: Mediatie / Direct-pad model (+ voorafgaand bladverlies op logit-schaal en stamnecrose)
+fit_s3 <- glmmTMB(update(f_surv_basis, . ~ . + essenmijt_aanwezig + bv_logit + necrose_aanwezig),
+                  family = binomial(link = "cloglog"), data = surv_cc)
+
+# Gevoeligheidsanalyse 1: Mixed-effects Cox model (coxme) met kalenderjaar als tijdsas
+fit_cox <- coxme(
+  Surv(jaar, jaar_volgend, dood) ~ essenmijt_aanwezig + omtrek_s +
+    waterbeschikbaarheid + (1 | proefvlak),
+  data = surv_cc
+)
+
+# Gevoeligheidsanalyse 2: Zonder het verdachte mijt-jaar 2024
+surv_cc_z24 <- surv_cc |> filter(jaar != 2024, jaar_volgend != 2024)
+fit_s1_z24 <- glmmTMB(update(f_surv_basis, . ~ . + essenmijt_aanwezig),
+                      family = binomial(link = "cloglog"), data = surv_cc_z24)
+```
+
+```{r}
+#| label: tbl-surv-selectie
+#| tbl-cap: "Modelselectie voor de discrete-tijd hazardmodellen op dezelfde dataset (surv_cc)."
+#| code-summary: "Vergelijk AIC en Likelihood Ratio Tests tussen S0, S1, S2 en S3"
+
+tibble(
+  Model = c(
+    "S0: Basis (ns(jaar,3) + omtrek_s + water)",
+    "S1: S0 + essenmijt_aanwezig (boom, totaal effect)",
+    "S2: S0 + druk_afw + druk_gem (plot binnen/tussen)",
+    "S3: S1 + bv_logit + necrose (direct effect / mediatie)"
+  ),
+   AIC = round(c(AIC(fit_s0), AIC(fit_s1), AIC(fit_s2), AIC(fit_s3)), 1),
+  LogLik = round(c(logLik(fit_s0), logLik(fit_s1), logLik(fit_s2), logLik(fit_s3)), 1),
+  `LRT t.o.v. referentie` = c(
+    "—",
+    paste0("vs S0: p = ", scales::pvalue(anova(fit_s0, fit_s1)$`Pr(>Chisq)`[2])),
+    paste0("vs S0: p = ", scales::pvalue(anova(fit_s0, fit_s2)$`Pr(>Chisq)`[2])),
+    paste0("vs S1: p = ", scales::pvalue(anova(fit_s1, fit_s3)$`Pr(>Chisq)`[2]))
+  )
+) |> knitr::kable()
+```
+
+```{r}
+#| label: tbl-surv-hrs
+#| tbl-cap: "Geschatte Hazard Ratios (HR) met 95%-betrouwbaarheidsintervallen voor de survivalmodellen."
+#| code-summary: "Extraheer Hazard Ratios voor S1, S2, S3, S1 zonder 2024 en Coxme"
+
+hr_tabel <- function(m, naam) {
+  broom.mixed::tidy(m, effects = "fixed", exponentiate = TRUE, conf.int = TRUE) |>
+    filter(!str_starts(term, "ns\\("), term != "(Intercept)") |>
+    transmute(
+      Model = naam,
+       Parameter = term,
+      HR = round(estimate, 2),
+      `95% BI Laag` = round(conf.low, 2),
+      `95% BI Hoog` = round(conf.high, 2),
+      `p-waarde` = scales::pvalue(p.value)
+    )
+}
+
+cox_beta <- fixef(fit_cox)
+cox_se <- sqrt(diag(vcov(fit_cox)))
+cox_z <- cox_beta / cox_se
+df_cox_hr <- tibble(
+  Model = "Gevoeligheid: Coxme",
+  Parameter = names(cox_beta),
+  HR = round(exp(cox_beta), 2),
+  `95% BI Laag` = round(exp(cox_beta - 1.96 * cox_se), 2),
+  `95% BI Hoog` = round(exp(cox_beta + 1.96 * cox_se), 2),
+  `p-waarde` = scales::pvalue(2 * (1 - pnorm(abs(cox_z))))
+)
+
+bind_rows(
+  hr_tabel(fit_s1, "S1: Totaal effect (cloglog)"),
+  hr_tabel(fit_s2, "S2: Plot mijtdruk (cloglog)"),
+  hr_tabel(fit_s3, "S3: Direct effect / mediatie (cloglog)"),
+  hr_tabel(fit_s1_z24, "Gevoeligheid: S1 zonder 2024"),
+  df_cox_hr
+) |> knitr::kable()
+```
+
+### Interpretatie van de overlevingsanalyse
+1. **Standplaats (`waterbeschikbaarheid == "nat"`):** Essen op natte bodems hebben in het totale-effectmodel (`S1`) een **meer dan drievoudig verhoogde jaarlijkse sterftekans (hazard)** ten opzichte van droge bodems. Wanneer we in model `S3` corrigeren voor het reeds opgebouwde kroonbladverlies (`bv_logit`) en stamvoetnecrose (`necrose_aanwezig`), neemt het directe effect van `waterbeschikbaarheid` af: dat bewijst dat natte gronden vooral dodelijk zijn *doordat* ze de kroonaftakeling en stamvoetnecrose versnellen.
+2. **Boomomtrek (`omtrek_s`):** Dikkere bomen overleven significant langer (`HR < 1` in `S1` en `S2`). Ook dit effect loopt grotendeels via een betere kroonvitaliteit (tragere toename van bladverlies).
+3. **Essenmijt (`essenmijt_aanwezig`, `druk_gem`, `druk_afw`):** Zowel op boomniveau (`S1`) als op proefvlakniveau (`S2`) en na weglating van 2024 (`S1 zonder 2024`) is er **geen enkel bewijs dat essenmijt de sterftekans verhoogt** ($p > 0.20$ in alle modellen).
+
+---
+
+# Deel 2: Trendanalyse van het Bladverlies (NNV 0–100% in 5%-stappen)
+
+## Rationale voor de keuze van het trendmodel en de kritiek op `ordbeta()`
+
+### De aard van het meetproces: NNV in 5%-stappen en Europese klassen
+In het veld wordt het kroonbladverlies (*Netto Naald-/Bladverlies*, NNV) visueel geschat in **discrete stappen van 5%** ($0\%, 5\%, 10\%, 15\%, \dots, 95\%, 100\%$), aangevuld met een specifieke code $99\%$ voor een boom waarvan de kroon volledig is afgestorven op één enkele levende twijg of waterscheut na. Daarnaast worden deze percentages voor Europese rapportage (ICP Forests) ingedeeld in 5 ordinale klassen: Klasse 0 ($0\text{–}10\%$), Klasse 1 ($11\text{–}25\%$), Klasse 2 ($26\text{–}60\%$), Klasse 3 ($61\text{–}99\%$) en Klasse 4 ($100\%$, dood).
+
+Wanneer we de evolutie van het latente (werkelijke, continue) proportionele bladverlies $Y^* \in (0, 1)$ over de tijd willen modelleren, hebben we vier modelopties met elk hun eigen aannames:
+
+1. **Gewone Beta-regressie (`beta_family`) op levende bomen (`bladverlies < 100`):**
+   Omdat er in de volledige dataset **geen enkele boom met exact 0% bladverlies** voorkomt (het minimum is 2%), liggen alle waarnemingen van *levende* bomen strikt in het open interval $[0.02, 0.99] \subset (0, 1)$. Voor levende bomen is dus **geen enkele kunstmatige transformatie** nodig! Het nadeel is echter dat het sterftejaar zelf ($100\%$) niet mee gemodelleerd kan worden zonder een arbitraire verschuiving naar bv. $0.975$.
+2. **Ordered Beta Regression (`ordbeta` in `glmmTMB`):**
+   Dit model (Kubinec, 2023) combineert een continue Beta-verdeling op $(0, 1)$ met twee geordende drempelwaarden (*cutpoints*) voor exacte puntmassa op $0$ en $1$. Het grote praktische voordeel in `glmmTMB` is dat het razendsnel converteert én direct een **AR(1)-autocorrelatiestructuur op boomniveau (`ar1(fjaar + 0 | boom_id)`)** ondersteunt, inclusief correctie voor het ontbrekende jaar 2024 ($
+ho^2$).
+3. **Waarom de kritiek van je collega op `ordbeta()` theoretisch volkomen terecht is (Gecensureerde Beta-data):**
+   Zoals je collega terecht opmerkt: *"De bladverliesklassen kan je zien als links- (klasse 0), interval- (klasse 1, 2, 3) en rechts- (klasse 4) gecensureerde beta data."* 
+   * In `ordbeta()` wordt een score van $0$ of $1$ behandeld als een echte discrete puntmassa, en een score in $(0, 1)$ als een exact gemeten puntwaarde.
+   * In werkelijkheid is zowel een **Europese bladverliesklasse** als een **5%-schatting** het gevolg van *interval- en grenscensurering* van een continue latente Beta-variabele $Y^* \sim \text{Beta}(\mu \phi, (1-\mu)\phi)$ op $(0, 1)$:
+     * **Voor de 5%-stappen van NNV:**
+       * Een score van $0\%$ betekent dat het werkelijke bladverlies kleiner is dan $2.5\%$: **links-gecensureerd** op $(0, 0.025]$.
+       * Een score van $p\%$ (voor $p \in \{5, 10, \dots, 95\}$) betekent dat het werkelijke bladverlies in het afrondingsinterval $[p - 2.5\%, p + 2.5\%]$ ligt: **interval-gecensureerd** op $[(p-2.5)/100, (p+2.5)/100]$.
+       * Een score van $99\%$ (laatste levende scheut) ligt in $[0.975, 0.995]$: **interval-gecensureerd**.
+       * Een score van $100\%$ (volledige ontbladering/sterfte) ligt in $[0.995, 1)$ (of $[0.975, 1)$): **rechts-gecensureerd** op $[y_{\text{lower}}, 1)$.
+     * **Voor de Europese bladverliesklassen (Klasse 0 t.e.m. 4):**
+       * **Klasse 0 ($0\text{–}10\%$):** Links-gecensureerd op $(0, 0.10]$ (`cens = "left"`, bovengrens $0.10$).
+       * **Klasse 1 ($11\text{–}25\%$):** Interval-gecensureerd op $[0.10, 0.25]$ (`cens = "interval"`).
+       * **Klasse 2 ($26\text{–}60\%$):** Interval-gecensureerd op $[0.25, 0.60]$ (`cens = "interval"`).
+       * **Klasse 3 ($61\text{–}99\%$):** Interval-gecensureerd op $[0.60, 0.99]$ (`cens = "interval"`).
+       * **Klasse 4 ($100\%$):** Rechts-gecensureerd op $[0.99, 1.0)$ (`cens = "right"`, ondergrens $0.99$).
+
+Hieronder voeren we eerst de frequentistische modelfamilie (`glmmTMB`) en de stapsgewijze modelselectie uit (sectie 3.2–3.5), en bouwen we daarna in **sectie 3.6** exact het gecensureerde Beta-model in `brms` én de 30x snellere *data augmentation* Stan-implementatie in `cmdstanr` (conform [brms issue #1657](https://github.com/paul-buerkner/brms/issues/1657)) voor zowel de 5%-stappen als de Europese klassen.
+
+## Voorbereiding van de trenddataset (`ana_lag`)
+
+Om informatielekken en *pseudo-replicatie* door reeds gestorven bomen te vermijden, behouden we enkel de waarnemingen tot en met het sterftejaar (`!na_dood`). Daarnaast zorgen we ervoor dat alle te vergelijken modellen A t.e.m. F op **exact dezelfde complete-case dataset (`ana_lag`)** draaien, zodat Likelihood Ratio Tests (`anova()`) en `AIC`-vergelijkingen wiskundig geldig zijn.
+
+```{r}
+#| label: trend-data-prep
+#| code-summary: "Maak de gemeenschappelijke trenddataset (ana_lag) inclusief censureringsgrenzen aan"
+
+ana <- df |>
+  filter(!na_dood) |>
+  mutate(
+    y        = bladverlies / 100,
+    cjaar    = jaar - min(jaar),
+    fjaar    = factor(jaar, levels = min(jaar):max(jaar)), # Alle 12 jaren voor correcte AR(1) stapgrootte!
+    omtrek_s = as.numeric(scale(log(omtrek_imp))),
+    
+    # 1. Censureringsgrenzen voor de 5%-stappen van NNV (0-100%):
+    cens_5pct = case_when(
+      bladverlies == 0   ~ "left",
+      bladverlies == 100 ~ "right",
+      TRUE               ~ "interval"
+    ),
+    y_low_5pct = case_when(
+      bladverlies == 0   ~ 0.025, # Voor brms left-censoring staat de bovengrens in de eerste variabele!
+      bladverlies <= 3   ~ 0.005,
+      bladverlies == 99  ~ 0.975,
+      bladverlies == 100 ~ 0.995, # Voor right-censoring is dit de ondergrens [0.995, 1)
+      TRUE               ~ (bladverlies - 2.5) / 100
+    ),
+    y_high_5pct = case_when(
+      bladverlies == 0   ~ 0.025,
+      bladverlies <= 3   ~ 0.045,
+      bladverlies == 99  ~ 0.995,
+      bladverlies == 100 ~ 0.995,
+      TRUE               ~ (bladverlies + 2.5) / 100
+    ),
+    
+    # 2. Censureringsgrenzen voor de Europese bladverliesklassen (Klasse 0 t.e.m. 4):
+    cens_euro = case_when(
+      bladverlies <= 10  ~ "left",
+      bladverlies == 100 ~ "right",
+      TRUE               ~ "interval"
+    ),
+    y_low_euro = case_when(
+      bladverlies <= 10  ~ 0.10,  # In brms bevat y bij "left" de bovengrens (0.10)
+      bladverlies <= 25  ~ 0.10,
+      bladverlies <= 60  ~ 0.25,
+      bladverlies <= 99  ~ 0.60,
+      bladverlies == 100 ~ 0.99   # In brms bevat y bij "right" de ondergrens (0.99)
+    ),
+    y_high_euro = case_when(
+      bladverlies <= 10  ~ 0.10,
+      bladverlies <= 25  ~ 0.25,
+      bladverlies <= 60  ~ 0.60,
+      bladverlies <= 99  ~ 0.99,
+      bladverlies == 100 ~ 0.99
+    )
+  )
+
+# Complete-case dataset voor de vertraagde (lagged) mijtvariabelen:
+ana_lag <- ana |>
+  drop_na(omtrek_s, mijt_vorig, druk_gem, druk_afw_vorig)
+
+tibble(
+  Dataset = c("Alle metingen t.e.m. sterftejaar (ana)", "Complete cases met lag-variabelen (ana_lag)"),
+  Aantal_metingen = c(nrow(ana), nrow(ana_lag)),
+  Unieke_bomen = c(n_distinct(ana$boom_id), n_distinct(ana_lag$boom_id)),
+  Unieke_plots = c(n_distinct(ana$proefvlak), n_distinct(ana_lag$proefvlak))
+) |> knitr::kable(caption = "Omvang van de dataset voor de trendmodellen.")
+```
+
+## Strategie voor modelselectie en vergelijking van kandidaatmodellen (`glmmTMB`)
+
+In plaats van een groot verzadigd model met alle mogelijke bodeminteracties te schatten en achteraf niet-significante termen weg te strepen, hanteren we een gestructureerde **hiërarchische opbouw van zes kandidaatmodellen (`fit_tA` t.e.m. `fit_tF`)** met dezelfde random-effectstructuur:
+
+* **Random effecten:** `(1 | proefvlak) + (0 + cjaar | proefvlak) + ar1(fjaar + 0 | boom_id)`.
+  * Waarom `(0 + cjaar | proefvlak)`? Elk proefvlak heeft een eigen snelheid van aftakeling. Omdat `waterbeschikbaarheid` en `druk_gem` op proefvlakniveau gemeten zijn, zou het weglaten van deze random helling ertoe leiden dat variatie tussen proefvlakken ten onrechte aan de vaste interactie `jaar * waterbeschikbaarheid` wordt toegeschreven (type I-fout).
+  * Waarom `ar1(fjaar + 0 | boom_id)`? Kroonbladverlies van eenzelfde boom in opeenvolgende jaren is sterk gecorreleerd. Doordat `fjaar` alle kalenderjaren `2014:2025` als factor-niveaus bevat, overbrugt `ar1()` het ontbrekende jaar 2024 automatisch met correlatie $\rho^2$.
+* **De 6 geneste vaste-effectmodellen:**
+  * **Model A (`fit_tA`):** Lineaire tijdstrend (`cjaar`) + `waterbeschikbaarheid` + `omtrek_s`. *(Toetst de basisaanname van lineaire achteruitgang).*
+  * **Model B (`fit_tB`):** Niet-lineaire tijdstrend via natuurlijke kubische spline `ns(jaar, 3)` + `waterbeschikbaarheid` + `omtrek_s`. *(Toetst of het verloop over de tijd gekromd is: `anova(fit_tA, fit_tB)`).*
+  * **Model C (`fit_tC`):** Interactie `ns(jaar, 3) * waterbeschikbaarheid` + `omtrek_s`. *(Toetst de centrale ecologische hypothese of bomen op natte gronden een ander temporeel aftakelingspatroon vertonen dan op droge gronden: `anova(fit_tB, fit_tC)`).*
+  * **Model D (`fit_tD`):** Model C + `mijt_vorig` (boomniveau, vorig jaar) + `druk_gem` (gemiddelde plotdruk). *(Toetst of essenmijt op boom- of plotniveau leidt tot meer bladverlies: `anova(fit_tC, fit_tD)`).*
+  * **Model E (`fit_tE`):** Model D + `druk_afw_vorig` (binnen-plot fluctuatie van mijtdruk in het vorige jaar). *(Toetst of jaren met extra hoge mijtdruk binnen eenzelfde plot gevolgd worden door extra bladverlies: `anova(fit_tD, fit_tE)`).*
+  * **Model F (`fit_tF`):** Model E + `cjaar:druk_gem`. *(Toetst of plots met een hogere gemiddelde mijtdruk sneller aftakelen over de tijd: `anova(fit_tE, fit_tF)`).*
+
+```{r}
+#| label: trend-modellen-fit
+#| code-summary: "Fit de 6 geneste kandidaatmodellen (A t.e.m. F) en vergelijk via AIC en LRT"
+
+re_structuur <- ~ . + (1 | proefvlak) + (0 + cjaar | proefvlak) + ar1(fjaar + 0 | boom_id)
+
+fit_t <- function(formula_fixed) {
+  glmmTMB(update(formula_fixed, re_structuur), family = ordbeta(), data = ana_lag)
+}
+
+fit_tA <- fit_t(y ~ cjaar + waterbeschikbaarheid + omtrek_s)
+fit_tB <- fit_t(y ~ ns(jaar, 3) + waterbeschikbaarheid + omtrek_s)
+fit_tC <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s)
+fit_tD <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s + mijt_vorig + druk_gem)
+fit_tE <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s + mijt_vorig + druk_gem + druk_afw_vorig)
+fit_tF <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s + mijt_vorig + druk_gem + druk_afw_vorig + cjaar:druk_gem)
+
+lrt_AB <- anova(fit_tA, fit_tB)
+lrt_BC <- anova(fit_tB, fit_tC)
+lrt_CD <- anova(fit_tC, fit_tD)
+lrt_DE <- anova(fit_tD, fit_tE)
+lrt_EF <- anova(fit_tE, fit_tF)
+
+tibble(
+  Model = c(
+    "A: Lineair (cjaar + water + omtrek_s)",
+    "B: Niet-lineair (ns(jaar,3) + water + omtrek_s)",
+    "C: Interactie tijd x water (ns(jaar,3) * water + omtrek_s)",
+    "D: C + mijt_vorig + druk_gem",
+    "E: D + druk_afw_vorig (within-between plot mijt)",
+    "F: E + cjaar:druk_gem"
+  ),
+  df = c(attr(logLik(fit_tA), "df"), attr(logLik(fit_tB), "df"), attr(logLik(fit_tC), "df"),
+         attr(logLik(fit_tD), "df"), attr(logLik(fit_tE), "df"), attr(logLik(fit_tF), "df")),
+  AIC = round(c(AIC(fit_tA), AIC(fit_tB), AIC(fit_tC), AIC(fit_tD), AIC(fit_tE), AIC(fit_tF)), 1),
+  LogLik = round(c(logLik(fit_tA), logLik(fit_tB), logLik(fit_tC), logLik(fit_tD), logLik(fit_tE), logLik(fit_tF)), 1),
+  `Toets (vorige stap)` = c(
+    "—",
+    paste0("A vs B: Chisq = ", round(lrt_AB$Chisq[2], 1), ", p = ", scales::pvalue(lrt_AB$`Pr(>Chisq)`[2])),
+    paste0("B vs C: Chisq = ", round(lrt_BC$Chisq[2], 1), ", p = ", scales::pvalue(lrt_BC$`Pr(>Chisq)`[2])),
+    paste0("C vs D: Chisq = ", round(lrt_CD$Chisq[2], 1), ", p = ", scales::pvalue(lrt_CD$`Pr(>Chisq)`[2])),
+    paste0("D vs E: Chisq = ", round(lrt_DE$Chisq[2], 1), ", p = ", scales::pvalue(lrt_DE$`Pr(>Chisq)`[2])),
+    paste0("E vs F: Chisq = ", round(lrt_EF$Chisq[2], 1), ", p = ", scales::pvalue(lrt_EF$`Pr(>Chisq)`[2]))
+  )
+) |> knitr::kable(caption = "Hiërarchische modelselectie voor het trendmodel van bladverlies.")
+```
+
+```{r}
+#| label: trend-final-summary
+#| code-summary: "Toon parameterschattingen en collineariteitscheck van het geselecteerde model (fit_tE)"
+
+fit_fin <- fit_tE
+
+broom.mixed::tidy(fit_fin, effects = "fixed", conf.int = TRUE) |>
+  transmute(
+    Term = term,
+    Schatting_logit = round(estimate, 3),
+    SE = round(std.error, 3),
+    `95% BI Laag` = round(conf.low, 3),
+    `95% BI Hoog` = round(conf.high, 3),
+    `p-waarde` = scales::pvalue(p.value)
+  ) |>
+  knitr::kable(caption = "Vaste effecten (op logit-schaal) van het geselecteerde trendmodel (fit_tE).")
+
+check_collinearity(fit_fin)
+```
+
+## Modeldiagnostiek (DHARMa)
+
+```{r}
+#| label: fig-trend-dharma
+#| fig-cap: "DHARMa gesimuleerde residudiagnostiek voor het geselecteerde trendmodel."
+#| code-summary: "Voer DHARMa simulaties en dispersie-/uniformiteitstesten uit"
+
+sim_trend <- simulateResiduals(fit_fin, n = 500)
+plot(sim_trend)
+plotResiduals(sim_trend, ana_lag$waterbeschikbaarheid, xlab = "Waterbeschikbaarheid")
+```
+
+## Marginale voorspellingen en gevoeligheidsanalyses (Beta op levende bomen, HGAM & CLMM)
+
+Naast het `ordbeta`-model controleren we of onze conclusies robuust zijn wanneer we:
+1. Een **gewone Beta-regressie (`beta_family`)** schatten op uitsluitend de levende bomen (`bladverlies < 100`, waarbij alle waarden tussen 2% en 99% liggen en dus geen enkele transformatie of `ordbeta`-aanname nodig is);
+2. Het verdachte mijt-jaar **2024 weglaten**;
+3. Een **Hiërarchisch GAM (`mgcv::bam`)** en een **Ordinaal Cumulative Link Mixed Model (`ordinal::clmm`)** op de 5 Europese klassen schatten.
+
+```{r}
+#| label: fig-trend-predicties
+#| fig-cap: "Marginale voorspellingen van het bladverlies over de tijd naar waterbeschikbaarheid (links) en naar gemiddelde mijtdruk op het proefvlak (rechts)."
+#| code-summary: "Genereer en plot marginale voorspellingen met ggpredict()"
+
+pred_tijd <- ggpredict(fit_fin, terms = c("jaar [2014:2025]", "waterbeschikbaarheid")) |>
+  as_tibble()
+
+ggplot(pred_tijd, aes(x = x, y = predicted * 100, color = group, fill = group)) +
+  geom_ribbon(aes(ymin = conf.low * 100, ymax = conf.high * 100), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1.2) +
+  scale_x_continuous(breaks = 2014:2025) +
+  scale_y_continuous(limits = c(0, 100)) +
+  scale_color_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  scale_fill_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  labs(
+    title = "Gemodelleerd verloop van het kroonbladverlies bij essen (2014–2025)",
+    subtitle = "Conditioneel op overleving t.e.m. het sterftejaar (inclusief random plot-slope en AR1)",
+    x = "Jaar", y = "Voorspeld bladverlies (%)",
+    color = "Waterbeschikbaarheid", fill = "Waterbeschikbaarheid"
+  ) +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: trend-gevoeligheid-modellen
+#| code-summary: "Voer gevoeligheidsanalyses uit: (1) zuivere Beta op levende bomen, (2) zonder 2024, (3) Ordinaal CLMM"
+
+# 1. Gewone Beta op levende bomen (bladverlies 2-99%, exact open interval (0,1) zonder transformatie!)
+ana_levend <- ana_lag |> filter(bladverlies < 100)
+fit_beta_levend <- update(fit_fin, data = ana_levend, family = beta_family(link = "logit"))
+
+# 2. Zonder het jaar 2024
+ana_zonder24 <- ana_lag |> filter(jaar != 2024)
+fit_z24 <- update(fit_fin, data = ana_zonder24)
+
+# 3. Ordinaal Cumulative Link Mixed Model (clmm) op de 5 Europese bladverliesklassen
+fit_clmm_euro <- clmm(
+  bladverliesklasse_ord ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s +
+    mijt_vorig + druk_gem + (1 | proefvlak) + (1 | boom_id),
+  data = ana_lag,
+  Hess = TRUE,
+  nAGQ = 1
+)
+
+bind_rows(
+  broom.mixed::tidy(fit_fin, effects = "fixed") |> mutate(Model = "1. Hoofdmodel (ordbeta, t.e.m. sterftejaar)"),
+  broom.mixed::tidy(fit_beta_levend, effects = "fixed") |> mutate(Model = "2. Zuivere Beta (enkel levend: 2-99%)"),
+  broom.mixed::tidy(fit_z24, effects = "fixed") |> mutate(Model = "3. Gevoeligheid: Zonder 2024")
+) |>
+  filter(!str_starts(term, "ns\\("), term != "(Intercept)") |>
+  transmute(
+    Model, Term = term,
+    Estimate = round(estimate, 3), SE = round(std.error, 3),
+    `p-waarde` = scales::pvalue(p.value)
+  ) |>
+  knitr::kable(caption = "Vergelijking van de covariaateffecten over de gevoeligheidsanalyses heen.")
+```
+
+---
+
+## Verdieping (Kritiek Collega): Bladverlies en Klassen als Links-, Interval- en Rechts-Gecensureerde Beta-data (`brms` & `cmdstanr` Issue #1657)
+
+### Waarom gecensureerde Beta-regressie en waarom `brms` standaard traag is
+
+Zoals in sectie 3.1 uiteengezet, is de opmerking van je collega volledig terecht: een waargenomen bladverliesklasse (of een 5%-afrondingsklasse) is geen exacte puntwaarneming en heeft ook geen echte fysieke puntmassa op $0$ of $1$ zoals `ordbeta()` veronderstelt. Het is een **gecensureerde waarneming** van een latente continue variabele $Y^*_{it} \sim \text{Beta}(\mu_{it}\phi, (1-\mu_{it})\phi)$:
+
+* **Links-gecensureerd (`cens = "left"`):** $Y^*_{it} \in (0, U_{it}]$ (bijv. Klasse 0: $(0, 0.10]$, of 0% NNV: $(0, 0.025]$).
+* **Interval-gecensureerd (`cens = "interval"`):** $Y^*_{it} \in [L_{it}, U_{it}]$ (bijv. Klasse 1: $[0.10, 0.25]$, Klasse 2: $[0.25, 0.60]$, Klasse 3: $[0.60, 0.99]$; of een 5%-stap $p\%$: $[(p-2.5)/100, (p+2.5)/100]$).
+* **Rechts-gecensureerd (`cens = "right"`):** $Y^*_{it} \in [L_{it}, 1)$ (bijv. Klasse 4 / 100% NNV: $[0.99, 1)$ of $[0.995, 1)$).
+
+#### Het computationele probleem in standaard `brms`
+Wanneer je in `brms` de formule `y_low | cens(cens_type, y_high) ~ ...` met `family = Beta()` opgeeft, integreert de door `brms` gegenereerde Stan-code de gecensureerde waarnemingen analytisch/numeriek uit via de cumulatieve verdelingsfunctie (`beta_lcdf` en `beta_lccdf`):
+$$\log P(L_n \le Y^*_n \le U_n) = \text{log\_diff\_exp}\big(\text{beta\_lcdf}(U_n \mid \alpha_n, \beta_n),\; \text{beta\_lcdf}(L_n \mid \alpha_n, \beta_n)\big)$$
+Omdat in onze dataset **100% van de waarnemingen** gecensureerd is (elke boom valt immers in een 5%-interval of een Europese klasse) én de onvolledige bètafunctie $I_x(\alpha, \beta)$ én haar afgeleiden naar $\alpha$ en $\beta$ tijdens HMC/NUTS bij elke leapfrog-stap numeriek berekend moeten worden, is standaard `brms` hier extreem traag.
+
+#### De oplossing uit `brms` Issue #1657 (Data Augmentation in Stan)
+In [GitHub issue #1657 van `brms`](https://github.com/paul-buerkner/brms/issues/1657) laat Hans Van Calster zien dat de alternatieve aanpak uit de *Stan User’s Guide* (**schatten van de gecensureerde waarden als latente parameters**, oftewel *Bayesian data augmentation*) maar liefst **~30 keer sneller** is en exact dezelfde posteriors oplevert:
+
+* In plaats van `beta_lcdf()` aan te roepen, declareren we in het `parameters`-blok een latente vector met exacte onder- en bovengrenzen:
+  ```stan
+  vector<lower=L_bounds, upper=U_bounds>[N] Y_latent;
+  ```
+* Vervolgens evalueren we in het `model`-blok uitsluitend de supersnelle en volledig gevectoriseerde dichtheidsfunctie `beta_lpdf()`:
+  ```stan
+  target += beta_lpdf(Y_latent | mu * phi, (1 - mu) * phi);
+  ```
+
+Hieronder staan beide implementaties volledig uitgewerkt: eerst de standaard `brms`-code (voor zowel de 5%-stappen als de Europese klassen), en daaronder de geoptimaliseerde `cmdstanr`-implementatie volgens issue #1657 die rechtstreeks gebruikmaakt van `brms::make_standata()`.
+
+### Optie A: Rechtstreekse specificatie in `brms`
+
+*(Opmerking: onderstaande `brms`- en `cmdstanr`-blokken hebben `eval: false` zodat het Quarto-document snel kan renderen op systemen zonder C++/Stan-compiler; zet `eval: true` om de MCMC-sampling daadwerkelijk te draaien).*
+
+```{r}
+#| label: brms-censored-beta
+#| eval: false
+#| code-summary: "Methode 1: Gecensureerde Beta-regressie in brms (voor 5%-stappen en Europese klassen)"
+
+library(brms)
+
+# A1. Model voor de 5%-stappen van NNV als gecensureerde Beta-data:
+bform_5pct <- bf(
+  y_low_5pct | cens(cens_5pct, y2 = y_high_5pct) ~ 
+    ns(jaar, 3) * waterbeschikbaarheid + omtrek_s + mijt_vorig + druk_gem + druk_afw_vorig +
+    (1 + cjaar || proefvlak) + (1 | boom_id) + ar(time = jaar, gr = boom_id, p = 1)
+)
+
+# A2. Model voor de 5 Europese bladverliesklassen:
+#     Klasse 0 = left-censored op (0, 0.10]
+#     Klasse 1 = interval-censored op [0.10, 0.25]
+#     Klasse 2 = interval-censored op [0.25, 0.60]
+#     Klasse 3 = interval-censored op [0.60, 0.99]
+#     Klasse 4 = right-censored op [0.99, 1.0)
+bform_euro <- bf(
+  y_low_euro | cens(cens_euro, y2 = y_high_euro) ~ 
+    ns(jaar, 3) * waterbeschikbaarheid + omtrek_s + mijt_vorig + druk_gem + druk_afw_vorig +
+    (1 + cjaar || proefvlak) + (1 | boom_id)
+)
+
+priors_beta <- c(
+  prior(normal(0, 2), class = "b"),
+  prior(student_t(3, 0, 2.5), class = "Intercept"),
+  prior(exponential(1), class = "sd"),
+  prior(gamma(0.01, 0.01), class = "phi")
+)
+
+fit_brms_euro <- brm(
+  formula = bform_euro,
+  data    = ana_lag,
+  family  = Beta(link = "logit"),
+  prior   = priors_beta,
+  chains  = 4, cores = 4, iter = 2000,
+  backend = "cmdstanr"
+)
+summary(fit_brms_euro)
+```
+
+### Optie B: De ~30x snellere *Data Augmentation* Stan-implementatie via `cmdstanr` (conform `brms` issue #1657)
+
+In onderstaande code gebruiken we `brms::make_standata()` om de designmatrix `X`, de spline-termen en de groepsindices voor `proefvlak` en `boom_id` automatisch en foutloos aan te maken, maar vervangen we de trage `beta_lcdf` likelihood door de gevectoriseerde *data augmentation* aanpak uit [brms issue #1657](https://github.com/paul-buerkner/brms/issues/1657).
+
+Omdat elke gecensureerde waarneming $n \in \{1, \dots, N\}$ (zowel links-, interval- als rechts-gecensureerd op $(0, 1)$) geschreven kan worden als een interval $[L_n, U_n]$ met:
+
+* **Links-gecensureerd (bv. Klasse 0):** $L_n = 10^{-5}$, $U_n = 0.10$;
+* **Interval-gecensureerd (bv. Klasse 1, 2, 3 of 5%-stappen):** $L_n = y_{\text{low}}$, $U_n = y_{\text{high}}$;
+* **Rechts-gecensureerd (bv. Klasse 4 = 100%):** $L_n = 0.99$, $U_n = 1 - 10^{-5}$;
+
+kunnen we in Stan v2.24+ rechtstreeks `vector<lower=L_bounds, upper=U_bounds>[N] Y_lat;` declareren en in één enkele gevectoriseerde regel `target += beta_lpdf(Y_lat | mu * phi, (1 - mu) * phi);` aanroepen!
+
+```{r}
+#| label: cmdstanr-issue-1657
+#| eval: false
+#| code-summary: "Methode 2 (Aanbevolen): Snelle Data-Augmentation Stan-implementatie (conform brms issue #1657)"
+
+library(brms)
+library(cmdstanr)
+library(posterior)
+
+# 1. Gebruik brms::make_standata() om de exacte designmatrix en random-effects structuur te bouwen
+bform_template <- bf(
+  y_low_euro | cens(cens_euro, y2 = y_high_euro) ~ 
+    ns(jaar, 3) * waterbeschikbaarheid + omtrek_s + mijt_vorig + druk_gem + druk_afw_vorig +
+    (1 + cjaar || proefvlak) + (1 | boom_id)
+)
+
+sdata <- make_standata(
+  formula = bform_template,
+  data    = ana_lag,
+  family  = Beta(link = "logit")
+)
+
+# Voeg expliciete vector-grenzen [L_bounds, U_bounds] toe voor de latente Beta-variabele
+# Kies hier of je de Europese klassen of de 5%-stappen (y_low_5pct / y_high_5pct) gebruikt:
+eps <- 1e-5
+sdata$L_bounds <- case_when(
+  ana_lag$cens_euro == "left"     ~ eps,
+  ana_lag$cens_euro == "interval" ~ ana_lag$y_low_euro,
+  ana_lag$cens_euro == "right"    ~ ana_lag$y_low_euro
+)
+sdata$U_bounds <- case_when(
+  ana_lag$cens_euro == "left"     ~ ana_lag$y_low_euro,
+  ana_lag$cens_euro == "interval" ~ ana_lag$y_high_euro,
+  ana_lag$cens_euro == "right"    ~ 1 - eps
+)
+
+# 2. Geoptimaliseerd Stan-model volgens het Data Augmentation principe (brms issue #1657):
+stan_code_1657 <- "
+data {
+  int<lower=1> N;                    // Totaal aantal waarnemingen
+  int<lower=1> K;                    // Aantal vaste effecten (incl. intercept)
+  matrix[N, K] X;                    // Designmatrix vaste effecten
+  vector<lower=0, upper=1>[N] L_bounds; // Ondergrens per waarneming
+  vector<lower=0, upper=1>[N] U_bounds; // Bovengrens per waarneming
+  
+  // Groepsniveau 1: proefvlak (random intercept + ongecorreleerde random slope cjaar)
+  int<lower=1> N_1;                  // Aantal proefvlakken
+  int<lower=1> M_1;                  // Aantal random termen op proefvlakniveau (2)
+  array[N] int<lower=1> J_1;         // Proefvlak-index per rij
+  vector[N] Z_1_1;                   // Kolom 1 (intercept = 1)
+  vector[N] Z_1_2;                   // Kolom 2 (cjaar)
+  
+  // Groepsniveau 2: boom_id (random intercept)
+  int<lower=1> N_2;                  // Aantal bomen
+  int<lower=1> M_2;                  // Aantal random termen op boomniveau (1)
+  array[N] int<lower=1> J_2;         // Boom-index per rij
+  vector[N] Z_2_1;                   // Kolom 1 (intercept = 1)
+}
+transformed data {
+  int Kc = K - 1;
+  matrix[N, Kc] Xc;                  // Gecentreerde designmatrix (zoals in brms)
+  vector[Kc] means_X;
+  for (i in 2:K) {
+    means_X[i - 1] = mean(X[, i]);
+    Xc[, i - 1] = X[, i] - means_X[i - 1];
+  }
+}
+parameters {
+  vector[Kc] b;                      // Regressiecoefficienten (vaste effecten)
+  real Intercept;                    // Tijdelijk intercept op gecentreerde schaal
+  real<lower=0> phi;                 // Precisieparameter Beta-verdeling
+  
+  vector<lower=0>[M_1] sd_1;         // SDs proefvlak (intercept & slope)
+  array[M_1] vector[N_1] z_1;        // Gestandaardiseerde random effecten proefvlak
+  vector<lower=0>[M_2] sd_2;         // SD boom_id
+  array[M_2] vector[N_2] z_2;        // Gestandaardiseerde random effecten boom_id
+  
+  // KERN VAN ISSUE #1657: Gecensureerde respons als latente parameter binnen [L_bounds, U_bounds]
+  vector<lower=L_bounds, upper=U_bounds>[N] Y_lat;
+}
+transformed parameters {
+  vector[N_1] r_1_1 = sd_1[1] * z_1[1];
+  vector[N_1] r_1_2 = sd_1[2] * z_1[2];
+  vector[N_2] r_2_1 = sd_2[1] * z_2[1];
+}
+model {
+  // Priors (identiek aan brms standaard / regulerende priors)
+  b ~ normal(0, 2);
+  Intercept ~ student_t(3, 0, 2.5);
+  phi ~ gamma(0.01, 0.01);
+  sd_1 ~ exponential(1);
+  sd_2 ~ exponential(1);
+  for (m in 1:M_1) z_1[m] ~ std_normal();
+  for (m in 1:M_2) z_2[m] ~ std_normal();
+  
+  // Lineaire predictor op logit-schaal
+  vector[N] mu = Intercept + Xc * b;
+  for (n in 1:N) {
+    mu[n] += r_1_1[J_1[n]] * Z_1_1[n] + r_1_2[J_1[n]] * Z_1_2[n] + r_2_1[J_2[n]] * Z_2_1[n];
+  }
+  mu = inv_logit(mu);
+  
+  // Volledig gevectoriseerde Beta-dichtheid op de latente parameters (geen trage beta_lcdf nodig!)
+  target += beta_lpdf(Y_lat | mu * phi, (1.0 - mu) * phi);
+}
+generated quantities {
+  real b_Intercept = Intercept - dot_product(means_X, b);
+}
+"
+
+mod_1657 <- cmdstan_model(write_stan_file(stan_code_1657))
+fit_cmdstan_1657 <- mod_1657$sample(
+  data = sdata,
+  chains = 4, parallel_chains = 4,
+  iter_warmup = 1000, iter_sampling = 1000,
+  refresh = 200
+)
+
+fit_cmdstan_1657$summary(variables = c("b_Intercept", "b", "phi", "sd_1", "sd_2")) |>
+  knitr::kable(digits = 3, caption = "Posterior schattingen uit het gecensureerde Beta Stan-model (conform brms issue #1657).")
+```
+
+---
+
+# Synthese van de Conclusies en Aanbevelingen
+
+1. **Standplaats (`waterbeschikbaarheid`) is de dominante omgevingsfactor:**
+   * Zowel in het discrete-tijd overlevingsmodel (`cloglog`) als in de longitudinale trendmodellen (`ordbeta`, zuivere Beta op levende bomen, en gecensureerde Beta) blijken essen op **natte bodems** veel zwaarder getroffen dan op droge bodems.
+   * Op droge standplaatsen overleeft circa **80%** van de bomen tot 2025 en stabiliseert het gemiddelde bladverlies van de overlevende bomen na 2019 rond **25–30%**. Op natte standplaatsen sterft bijna **59%** van de essen en stijgt het bladverlies niet-lineair door richting volledige kroonsterfte.
+2. **Mechanisme van sterfte (Mediatie via kroonbladverlies en stamvoetnecrose):**
+   * Uit het mediatie-overlevingsmodel (`fit_s3`) en de jaarlijkse Markov-transitiematrix blijkt dat een boom vrijwel nooit plotseling sterft vanuit een gezonde kroon ($\le 60\%$ bladverlies: jaarlijkse sterfte slechts 0,8–2,6%). Pas wanneer het bladverlies oploopt tot **klasse 3 (61–99%)** en/of stamvoetnecrose optreedt, schiet de jaarlijkse sterftekans omhoog naar **24,0% per jaar** (en > 50% bij $\ge 90\%$ bladverlies).
+3. **Rol van de boomomtrek (`omtrek_s`):**
+   * Dikkere (oudere) essen vertonen zowel een trager tempo van kroonaftakeling als een significant lagere jaarlijkse sterftekans dan dunnere bomen.
+4. **Geen schadelijk effect van de essenmijt (*Eriophyes fraxinivorus*):**
+   * Na correctie voor de *confounding* met kalenderjaar (en na een zuivere splitsing in boomniveau, tussen-plot gemiddelde en binnen-plot fluctuaties) heeft de aanwezigheid of druk van de essenmijt **geen enkel significant verhogend effect op de sterfte of het bladverlies**. Het schijnbare "beschermende" effect in een naïeve analyse zonder kalenderjaar is een artefact van het feit dat galmijten vooral in de vroege jaren (2014–2016) op vitale, bloeiende kronen voorkwamen.
+5. **Methodologische aanbeveling voor begrensde kroonvitaliteitsdata:**
+   * Voor een snelle frequentistische verkenning met AR(1)-autocorrelatie bieden `ordbeta()` en een gewone Beta-regressie op levende bomen (`bladverlies < 100`) vrijwel identieke richtingen en conclusies.
+   * Wanneer men echter het meetproces van de **5%-afrondingsklassen of de Europese beschadigingsklassen (klasse 0 t.e.m. 4)** theoretisch exact wil rechtdoen als **links-, interval- en rechts-gecensureerde Beta-data**, verdient het *data-augmentation* Stan-model (conform [brms issue #1657](https://github.com/paul-buerkner/brms/issues/1657)) de voorkeur boven standaard `brms`, omdat het de trage numerieke integratie van `beta_lcdf()` omzeilt en een snelheidswinst van een factor ~30 oplevert.

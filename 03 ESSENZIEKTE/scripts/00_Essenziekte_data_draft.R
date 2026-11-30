@@ -187,6 +187,8 @@ df_proefvlak_eig <- read_excel(prv_es_textuur_path) %>%
 # Lees bladverliesdata
 # ========================
 
+#De data in de databank is reeds aangepast dat dode bomen aanwezig blijven
+
 df_esmeting_raw <-
   DBI::dbGetQuery(con, sqlcodemeting) %>%
   # filter(!is.na(meting_id)) |>
@@ -202,15 +204,88 @@ df_esmeting_raw <-
     ),
     beschadigd = cut(bladverlies, c(0, 25, 100),
       include.lowest = TRUE, label = c("ok", "beschadigd")
+    ),
+    essenmijt_aanwezig = case_when(
+      essenmijt_code == "1" ~ 1,
+      essenmijt_code == "2" ~ 1,
+      essenmijt_code == "0" ~ 0,
+      TRUE ~ NA_integer_
     )
-  ) |>
-  filter(
-    !is.na(bladverlies),
-    !(proefvlak_nummer == 76 & jaar >= 2023), # niet bezocht
-    !(proefvlak_nummer == 84097 & jaar == 2023), # niet bezocht
-    !(proefvlak_nummer == 861011 & jaar > 2022) # niet bezocht
-  ) |>
-  semi_join(df_proefvlak_eig, join_by(proefvlak_nummer)) # filter on known prv
+  ) |> 
+  group_by(proefvlak_nummer, jaar) |> 
+  mutate(
+    essenmijt_druk = mean(essenmijt_aanwezig, na.rm = TRUE)) |> 
+  group_by(proefvlak_nummer, boom_id) |> 
+  mutate(omtrek = min(omtrek, na.rm = TRUE),# alleen eerste jaar omtrekmeting)
+         sterftejaar = min(jaar[bladverlies == 100], na.rm = TRUE),
+         gestorven = !is.na(sterftejaar),
+         aantal_jaar = n()) |> 
+  group_by(proefvlak_nummer) |> 
+  mutate(max_aantal_jaren = max(aantal_jaar),
+         max_essenmijt_druk = max(essenmijt_druk, na.rm = TRUE)) |> 
+  ungroup() |> 
+  mutate(proefvlak_gebruikt = max_aantal_jaren >= 5,
+         boom_gebruikt = !is.na(omtrek))
+
+write_excel_csv2(df_esmeting_raw,
+  file.path(here::here(), "03 ESSENZIEKTE", "interim", "df_esmeting_raw.csv"))
+
+
+# filter dat het proefvlak minstens 5 jaren bemonsterd is
+# filter dat de omtrek van de boom aanwezig moet zijn
+# filter de waarnemingen weg die enkel dode bomen bevatten maar het jaar erop toch weer levende bevatten
+df_esmeting_filtered <- df_esmeting_raw |> 
+  dplyr::filter(proefvlak_gebruikt,
+         boom_gebruikt,
+         !is.na(bladverlies)) |> 
+  dplyr::filter(!(jaar == 2024 & proefvlak_nummer == 36),
+                !(jaar >= 2024 & proefvlak_nummer == 76), #2023 behouden
+                !(jaar == 2024 & proefvlak_nummer == 302))
+
+
+#vind alle locaties waar er in een jaar enkel de dode bomen zijn gesampled
+#dit betekent immers dat er geen echte bemonstering geweest is
+# df_esmeting_filtered |>  
+#   mutate(aantal_bomen_pv = n_distinct(boom_id), .by = "proefvlak_nummer") |> 
+#   group_by(jaar, proefvlak_nummer, aantal_bomen_pv) |>
+#   summarise(aantal = n(), aantal_dood = sum(bladverlies == 100)) |> 
+#   mutate(pct_dood = aantal_dood / aantal,
+#          pct_bemonsterd = aantal / aantal_bomen_pv) |> 
+#   filter(pct_dood == 1, pct_bemonsterd < 1) |> 
+#   arrange( proefvlak_nummer, jaar)
+
+### add proefvlak eigenschappen
+
+df_esmeting <- df_esmeting_filtered |> 
+  left_join(df_proefvlak_eig, by = "proefvlak_nummer") |> 
+  mutate(
+    drainagegroep = case_match(drainagegroep,
+      c("1121", "413019") ~ "abcd",
+      c("767", "302") ~ "efghi",
+      .default = drainagegroep
+    )
+  )
+
+
+write_excel_csv2(
+  df_esmeting, 
+  file = file.path("03 essenziekte", "interim", "df_esmeting.csv"))
+
+
+write_excel_csv2(
+  df_esmeting_filtered, 
+  file = file.path("03 essenziekte", "interim", "df_esmeting_filtered.csv"))
+
+ggplot(df_esmeting, aes(x = jaar, y = bladverlies, group = boom_id)) +
+  geom_line(aes(color = waterbeschikbaarheid)) +
+  facet_wrap(~proefvlak_nummer) +
+  labs(x = "jaar", y = "bladverlies(%)", color = "waterbeschikbaarheid")
+
+
+
+
+
+
 
 # overzicht bomen
 # ===============
@@ -227,52 +302,8 @@ tree_overview <- df_esmeting_raw |>
     essenmijt = sum(essenmijt == "Aanwezig", na.rm = TRUE)
   )
 
-# toegevoegde records
-# =====================
-
-added_death_records <- tree_overview |>
-  select(proefvlak_nummer, boom_id) |>
-  cross_join(data.frame(jaar = 2014:2025)) |>
-  left_join(
-    tree_overview,
-    join_by(proefvlak_nummer, boom_id)
-  ) |>
-  filter(jaar > sterftejaar) |>
-  mutate(
-    expanded = TRUE,
-    bladverlies = 100
-  )
 
 
-# Essentiële analyse-informatie
-# =================================
-
-df_esmeting <- df_esmeting_raw |>
-  mutate(expanded = FALSE) |>
-  select(proefvlak_nummer, boom_id, jaar, bladverlies, expanded, meting_id) |>
-  left_join(tree_overview, join_by(proefvlak_nummer, boom_id)) |>
-  filter(jaar <= sterftejaar | is.na(sterftejaar)) |>
-  bind_rows(added_death_records) |>
-  left_join(df_proefvlak_eig, join_by(proefvlak_nummer)) |>
-  group_by(proefvlak_nummer, jaar) |>
-  mutate(essenmijt_in_plot = sum(essenmijt) > 0)
-
-
-# Pivot tabel van aantal waarnemingen
-# =====================================
-
-df_esmeting_pivot <- df_esmeting |>
-  filter(expanded == FALSE) |>
-  ungroup() |>
-  summarise(aantal_bomen = n(), .by = c(proefvlak_nummer, jaar)) %>%
-  mutate(jaar = as.numeric(jaar)) |>
-  arrange(jaar) |>
-  pivot_wider(
-    id_cols = proefvlak_nummer,
-    names_from = jaar,
-    values_from = aantal_bomen,
-    values_fill = 0
-  )
 
 write_csv2(df_esmeting_pivot,
   file = paste0(out, "aantal_bomen_proefvlak_jaar.csv")

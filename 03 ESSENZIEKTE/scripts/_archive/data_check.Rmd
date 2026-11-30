@@ -1,0 +1,78 @@
+---
+title: "Data check"
+author: "Pieter Verschelde"
+date: "2026-05-05"
+output: html_document
+self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+```{r}
+
+source(file.path(here::here(),
+                 "03 Essenziekte",
+                 "scripts",
+                 "00_essenziekte_data.R"))
+proefvlakken <- sort(unique(df_esmeting_raw$proefvlak_nummer))
+```
+
+```{r}
+
+for (pr in proefvlakken) {
+  cat("Proefvlak: ", pr, "\n")
+if (pr ==  6 ) cat('OK\n')
+if (pr ==  36 ) 
+  cat('Waarom herstelt 36_83 zich? Op 99% zetten?\n',
+      'Waarom boom 556 enkel in 2023? Zou dit niet 36_589 zijn\n',
+      'Waarom 84 tem 87 niet in 2024 gemeten en de rest wel?')
+if (pr ==  40 ) cat('OK - niet bezocht in 2024\n')
+if (pr ==  49 ) cat('OK - niet bezocht in 2024\n')
+if (pr ==  55 ) cat('Abnormale waarde van 55_108?\n')
+if (pr ==  56 ) cat('OK - niet bezocht in 2024\n ')
+if (pr ==  76 ) cat('Geen bezoeken meer vanaf 2023\n')
+if (pr ==  101 ) cat('Waarom wel meting 101_175 en 101_179 in 2024?\n')
+if (pr ==  111 ) cat('Waarom geen meting van 111_182 en 111_183 in 2024?\n')
+if (pr ==  205 ) cat('Waarom geen meting van 205_186 en 205_187 in 2024?\n')
+if (pr ==  214 ) 
+  cat('214_181 weglaten uit data\n',
+      'Waarom geen meting in 2024 voor 214_190 en 214_193?\n')
+if (pr ==  302 ) cat('Waarom geen meting in 2024 voor 302_199 en 302_200\n')
+if (pr ==  402 ) cat('Waarom geen meting in 2024 voor 402_204 en 402_207\n')
+if (pr ==  415 ) cat('Waarom geen meting van 415_214 in 2024?\n')
+if (pr ==  416 ) 
+  cat('Waarom soms geen meting in 2024?\n',
+      'Boom 416_196 en 416_213 zijn nieuwe bomen of zijn foute namen?\n')
+if (pr ==  454 ) cat('OK - geen meting in 2024')
+if (pr ==  508 ) cat('Waarom sommige bomen wel en andere niet gemeten in 2024')
+if (pr ==  721 ) cat('OK - geen meting in 2024\n')
+if (pr ==  767 ) cat('OK - geen meting in 2024\n')
+if (pr ==  1118 ) cat('OK - geen meting in 2024\n')
+if (pr ==  1121 ) cat('OK - geen meting in 2024\n')
+if (pr ==  1176 ) cat('OK - geen meting in 2024\n')
+if (pr ==  1218 ) cat('Klopt dit dat boom 12 enkel in 2023 gemeten was en dood was?')
+if (pr ==  1231 ) cat('OK\n')
+if (pr ==  84097 ) cat('OK - geen meting in 2023\n')
+if (pr ==  323097 ) cat('OK<n')
+if (pr ==  324071 ) cat('Waarom geen meting in 2024 voor 145, 149, 150, 152, 153?\n')
+if (pr ==  413019 ) cat('OK\n')
+if (pr ==  861011 ) print('OK - geen meting vanaf 2023\n')
+  data <- df_esmeting_raw |> 
+    filter(proefvlak_nummer == pr) |> 
+    complete(expand.grid(boom_id = boom_id, jaar = 2014:2025)) |> 
+    mutate(is_gemeten = !is.na(bladverlies))
+  
+  print(ggplot(data, aes(x = jaar)) +
+    geom_point(aes(y = bladverlies)) + 
+    geom_line(aes(y = bladverlies)) + 
+    geom_point(aes(y = -5, color = is_gemeten)) +
+    scale_color_manual(values = c(inbo_oranjerood, inbo_donkergroen)) +
+    facet_wrap(~boom_id))
+}
+```
+
+
+
+

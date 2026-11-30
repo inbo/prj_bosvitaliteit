@@ -1,0 +1,419 @@
+---
+title: "Essenziekte: verbeterde analyse van sterfte en bladverlies"
+lang: nl
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+# 0. Wat is er aangepast en waarom
+
+De onderstaande punten zijn vastgesteld door `df_esmeting.csv` en `02_Essenziekte_modelbouw.R` door te lichten (cijfers gecontroleerd in Python).
+De R-code in dit document is **niet uitgevoerd** tijdens het opstellen (geen R in de sandbox): draai het document eenmaal volledig en pas waar nodig aan (vooral convergentie van de glmmTMB-modellen).
+
+## 0.1 Fouten / risico's in het oorspronkelijke script
+
+| # | Probleem in het oorspronkelijke script | Gevolg | Oplossing hier |
+|---|---|---|---|
+| 1 | **Survival: dode bomen blijven in de risk set.** Na het jaar met 100 % bladverlies blijven er rijen met `dood = 0` staan. In de data: 415 van de 2592 rijen met een volgende waarneming zijn bomen die al dood zijn (16 %). | Het sterfterisico wordt onderschat; covariaateffecten zijn vertekend. | Enkel rijen met `bladverlies < 100` en een volgende waarneming (2177 rijen, 108 events). |
+| 2 | **`essenmijt_vorigjaar` gebruikt `lead()`**, dus de waarde van het *volgende* jaar (bij `essenmijt_plot_vorigjaar` idem). | Omgekeerde causaliteit: een boom die net dood is, heeft in dat jaar een andere mijtscore. Het model test dus niet wat de naam zegt. | Covariaten worden gemeten aan het *begin* van het interval (= toestand vóór de sterfte). |
+| 3 | **Geen correctie voor kalenderjaar in de survival.** Mijtdruk was het hoogst in 2014 (17 % van de bomen), terwijl het sterfterisico toen het laagst was (< 1 % per jaar) en later oploopt tot > 10 %. | Naïef lijkt mijt *beschermend* (5,4 % vs 1,3 % sterfte per jaar bij mijt afwezig vs aanwezig): een artefact van de tijdstrend. | Basislijnhazard als functie van kalenderjaar (`ns(jaar, 3)`) in alle modellen. |
+| 4 | **Tijdsintervallen van 2 jaar** (2024 is slechts in 15 van de 29 proefvlakken opgenomen; 102 intervallen overspannen 2023 → 2025). Cox met kalenderjaren heeft bovendien veel ties (108 events over 11 tijdstippen). | Event-tijd wordt grof toegekend. | Discrete-tijd hazardmodel (binomiaal, `cloglog`-link) met `offset(log(dt))`; Cox blijft als gevoeligheidsanalyse. |
+| 5 | **Bladverlies (start) niet in het sterftemodel.** Het is veruit de sterkste voorspeller (jaarlijks risico ≈ 1 % bij ≤ 15 %, ≈ 59 % bij 90–99 %). | Mijteffect is een *totaal* effect, zonder zicht op het mechanisme. | Twee modellen: zonder bladverlies (totaal effect) en met (direct effect / mediatie). |
+| 6 | **Trendmodel: bomen blijven na hun dood in de data** (416 waarnemingen met 100 %, 15 % van de rijen) in `fit1full`/`fit1sel`. | Pseudo-replicatie van een absorberende toestand; de trend wordt door de doden gedomineerd. | Data tot en met het sterftejaar (zoals al deels in `fit2`), nu consequent in alle modellen. |
+| 7 | **Beta-transformatie `0.025 + y*(0.975-0.025)`** is arbitrair, en 525 waarden (18 %) zijn exact 100 %. Het sterftejaar ligt daardoor op een kunstmatige `logit(0.975)`. | Resultaten gevoelig voor een willekeurige keuze. | `ordbeta()` (ordered beta; verwerkt 0 en 1 expliciet, geen transformatie). Gevoeligheidsanalyse: gewone beta op levende bomen (`bladverlies < 100`, waarden 2–99 dus zonder transformatie). |
+| 8 | **`max_essenmijt_druk`** is een *plotniveau*-variabele (constant binnen proefvlak, 29 waarden) en het maximum over de jaren van een noisy proportie (4–22 bomen per plot). Het negeert timing en wordt hoger naarmate er meer jaren/bomen zijn. | Effectieve steekproefgrootte = 29, niet 2848. Maximum-statistiek is vertekend. | Splitsing in *tussen*-plot (gemiddelde druk) en *binnen*-plot (afwijking, vorig jaar), plus boomniveau-mijt van het vorige meetjaar. |
+| 9 | `essenmijt_druk_vorig` en `essenmijt_vorig` zijn gemaakt maar nooit gebruikt. De `coalesce(lag(), current)` vult 2014 op met de huidige waarde. | Contemporaan i.p.v. vertraagd effect. | Echte lag (meetjaar ervoor); 2014 valt weg bij lag-modellen en alle vergelijkbare modellen draaien op **dezelfde dataset**. |
+| 10 | **Plotniveau-covariaten overparametriseren**: `waterbeschikbaarheid`, `drainagegroep`, `textuurgroep` zijn alle constant per proefvlak (29 plots). `overige` valt in beide variabelen samen met dezelfde 4 plots; `drainagegroep:waterbeschikbaarheid` heeft cellen met 1 plot (overige × droog). | Verzadigd model, collineariteit, zeer onzekere schattingen. | Beperkte a-priori modelset (water, omtrek; drainage/textuur enkel als aparte gevoeligheidsanalyse). |
+| 11 | **Geen random slope voor jaar per proefvlak**, terwijl de interessante covariaten (water, mijt) op plotniveau zitten. | Te kleine standaardfouten voor `cjaar:waterbeschikbaarheid`. | `(1 | proefvlak) + (0 + cjaar | proefvlak)`. |
+| 12 | **`omtrek = Inf`** (boom `36_589`, 10 waarnemingen; één waarneming van `416_213`) wordt weggefilterd; de omtrek is bovendien constant binnen boom (eenmalig gemeten). | Stille verwijdering van een volledige boom; interpretatie als "begin-omtrek". | Expliciet `NA`, genoteerd; omtrek op `log` en geschaald. |
+| 13 | **Diagnostiek met Pearson-residuen + qqnorm** is niet geschikt voor beta/ordbeta-GLMM's. | Valse alarmen of valse gerustheid. | `DHARMa` gesimuleerde residuen (+ per jaar). |
+| 14 | **Jaar als smoother** stond als TO DO. | Lineaire trend is waarschijnlijk te beperkt (gemiddeld bladverlies: 29 % → 34 → 37 → 43 → … → 63 %; het verloop is niet lineair). | `ns(jaar, 3)` (kan ook met `mgcv`, zie sectie 4.5). |
+| 15 | `ggeffects` werd geladen, maar nooit gebruikt. | | Marginale voorspellingen met `ggpredict()`. |
+
+## 0.2 Datakwaliteit: te controleren
+
+- **Mijtscore 2024.** In 2024 zijn alle niet-ontbrekende waarden `0` (41 van de 99 rijen `NA`), terwijl het in de andere jaren 3–17 % is. Waarschijnlijk niet (volledig) gescoord. Gevoeligheidsanalyse zonder 2024 staat in sectie 3.4.
+- **2025:** 165 van de 234 rijen hebben `NA` voor mijt (aanwezig); dit zijn mogelijk dode bomen of niet-gescoorde plots.
+- **Twee bomen** (`302_202`, `36_80`) hebben `sterftejaar = 2024` in de bronbestand maar pas 100 % in 2025 (hun plot is in 2024 niet bezocht). Hier wordt het sterftejaar afgeleid uit de waarnemingen (eerste jaar met 100 %).
+- **Eén boom** herstelt van 100 % naar < 100 %. Wordt hier als dood in het eerste 100 %-jaar behandeld.
+- `gestorven`, `proefvlak_gebruikt`, `boom_gebruikt` zijn constant `TRUE`; `verwijderingstype` is volledig `NA`. Niet bruikbaar.
+
+# 1. Setup en data
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(glmmTMB)     # >= 1.1.9 voor ordbeta()
+library(coxme)
+library(survival)
+library(splines)
+library(ggeffects)
+library(DHARMa)
+library(performance)
+library(broom.mixed)
+
+theme_set(theme_minimal())
+
+# Pas het pad aan naar je eigen projectstructuur
+pad_data <- "../interim/df_esmeting.csv"
+# bv. file.path("03 essenziekte", "interim", "df_esmeting.csv")
+```
+
+```{r}
+#| label: data
+df_raw <- read_csv2(pad_data, na = c("", "NA"), show_col_types = FALSE)
+
+df <- df_raw |>
+  transmute(
+    proefvlak = factor(proefvlak_nummer),
+    boom_id   = factor(boom_id),
+    jaar      = as.integer(jaar),
+    bladverlies,
+    omtrek    = if_else(is.finite(omtrek), omtrek, NA_real_),  # Inf = ontbrekend
+    essenmijt_aanwezig,
+    essenmijt_druk,
+    waterbeschikbaarheid = factor(waterbeschikbaarheid, levels = c("nat", "droog")),
+    drainagegroep = factor(drainagegroep),
+    textuurgroep  = factor(textuurgroep)
+  ) |>
+  arrange(boom_id, jaar) |>
+  group_by(boom_id) |>
+  mutate(
+    # Sterftejaar uit de waarnemingen: eerste jaar met 100 % bladverlies
+    sterftejaar_obs = if (any(bladverlies == 100)) as.numeric(min(jaar[bladverlies == 100])) else NA_real_,
+    na_dood = !is.na(sterftejaar_obs) & jaar > sterftejaar_obs,
+    # Boomniveau mijt: vorige waarneming van dezelfde boom
+    mijt_vorig = lag(essenmijt_aanwezig)
+  ) |>
+  ungroup()
+
+# Plotniveau mijtdruk: 1 waarde per plot x jaar (is een proportie bomen met mijt)
+plot_jaar <- df |>
+  group_by(proefvlak, jaar) |>
+  summarise(
+    druk = if (all(is.na(essenmijt_druk))) NA_real_ else mean(essenmijt_druk, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(proefvlak, jaar) |>
+  group_by(proefvlak) |>
+  mutate(
+    druk_gem   = mean(druk, na.rm = TRUE),      # tussen-plot component
+    druk_vorig = lag(druk),                      # vorige bezochte jaar
+    druk_afw_vorig = druk_vorig - druk_gem       # binnen-plot component
+  ) |>
+  ungroup()
+
+df <- df |> left_join(plot_jaar, by = c("proefvlak", "jaar"))
+```
+
+## 1.1 Overzicht
+
+```{r}
+#| label: overzicht
+df |>
+  summarise(
+    bomen = n_distinct(boom_id),
+    proefvlakken = n_distinct(proefvlak),
+    waarnemingen = n(),
+    bomen_dood = n_distinct(boom_id[!is.na(sterftejaar_obs)]),
+    waarnemingen_na_dood = sum(na_dood),
+    omtrek_ontbreekt = sum(is.na(omtrek))
+  )
+
+df |>
+  group_by(jaar) |>
+  summarise(
+    proefvlakken = n_distinct(proefvlak),
+    n = n(),
+    gem_bladverlies = mean(bladverlies),
+    mijt_aanwezig = mean(essenmijt_aanwezig, na.rm = TRUE),
+    mijt_NA = sum(is.na(essenmijt_aanwezig))
+  )
+
+# Plot-niveau structuur van de covariaten (effectieve n = aantal plots)
+df |>
+  distinct(proefvlak, waterbeschikbaarheid, drainagegroep, textuurgroep) |>
+  count(waterbeschikbaarheid, drainagegroep, textuurgroep)
+```
+
+# 2. Overlevingsanalyse
+
+## 2.1 Data (correcte risk set)
+
+Per boom wordt elk interval `jaar -> volgend meetjaar` een rij, **enkel zolang de boom nog leeft** (`bladverlies < 100`).
+Covariaten staan op het *begin* van het interval; `dood = 1` als de boom aan het einde 100 % heeft.
+
+```{r}
+#| label: surv-data
+surv <- df |>
+  arrange(boom_id, jaar) |>
+  group_by(boom_id) |>
+  mutate(
+    jaar_volgend = lead(jaar),
+    bv_volgend   = lead(bladverlies)
+  ) |>
+  ungroup() |>
+  filter(bladverlies < 100, !is.na(jaar_volgend)) |>
+  mutate(
+    dood   = as.integer(bv_volgend == 100),
+    dt     = jaar_volgend - jaar,        # 1 jaar, of 2 jaar rond de gap in 2024
+    log_dt = log(dt),
+    omtrek_s = as.numeric(scale(log(omtrek))),
+    bv_logit = qlogis(bladverlies / 100), # bladverlies aan het begin van het interval
+    druk_afw = essenmijt_druk - druk_gem
+  )
+
+# Gemeenschappelijke dataset voor alle survivalmodellen
+surv_cc <- surv |>
+  drop_na(dood, essenmijt_aanwezig, essenmijt_druk, omtrek_s, waterbeschikbaarheid)
+
+c(rijen = nrow(surv), rijen_cc = nrow(surv_cc),
+  events = sum(surv$dood), events_cc = sum(surv_cc$dood))
+table(surv_cc$dt)
+```
+
+## 2.2 Verklaring van het naïeve effect
+
+```{r}
+#| label: surv-confounding
+surv |>
+  group_by(jaar) |>
+  summarise(sterfte_per_jaar = mean(dood), mijt = mean(essenmijt_aanwezig, na.rm = TRUE),
+            n = n()) |>
+  pivot_longer(c(sterfte_per_jaar, mijt)) |>
+  ggplot(aes(jaar, value, colour = name)) +
+  geom_line() + geom_point() +
+  labs(y = "Aandeel", colour = NULL,
+       title = "Mijtdruk en sterfte volgen een ander verloop in de tijd")
+
+# Naïef (misleidend): sterfte per mijtstatus zonder correctie voor jaar
+surv_cc |> group_by(essenmijt_aanwezig) |> summarise(sterfte = mean(dood), n = n())
+```
+
+## 2.3 Discrete-tijd hazardmodellen (hoofdanalyse)
+
+`binomial(link = "cloglog")` met `offset(log(dt))` is het discrete equivalent van een proportionele-hazardmodel waarbij `exp(coef)` een **hazard ratio** is, en dat netjes omgaat met intervallen van 1 en 2 jaar.
+
+```{r}
+#| label: surv-modellen
+f_basis <- dood ~ ns(jaar, 3) + omtrek_s + waterbeschikbaarheid +
+  offset(log_dt) + (1 | proefvlak)
+
+fit_s0 <- glmmTMB(f_basis, family = binomial(link = "cloglog"), data = surv_cc)
+
+# (a) Mijt op boomniveau, begin van het interval
+fit_s1 <- glmmTMB(update(f_basis, . ~ . + essenmijt_aanwezig),
+                  family = binomial(link = "cloglog"), data = surv_cc)
+
+# (b) Mijt op plotniveau: binnen/tussen-plot opgesplitst
+fit_s2 <- glmmTMB(update(f_basis, . ~ . + druk_afw + druk_gem),
+                  family = binomial(link = "cloglog"), data = surv_cc)
+
+# (c) Zoals (a) maar gecorrigeerd voor huidige kroonconditie
+#     (bladverlies is een mediator: dit is het "directe" effect van mijt)
+fit_s3 <- glmmTMB(update(f_basis, . ~ . + essenmijt_aanwezig + bv_logit),
+                  family = binomial(link = "cloglog"), data = surv_cc)
+
+anova(fit_s0, fit_s1)
+anova(fit_s0, fit_s2)
+anova(fit_s1, fit_s3)
+AIC(fit_s0, fit_s1, fit_s2, fit_s3)
+
+hr_tabel <- function(m) {
+  broom.mixed::tidy(m, effects = "fixed", exponentiate = TRUE, conf.int = TRUE) |>
+    select(term, HR = estimate, ondergrens = conf.low, bovengrens = conf.high, p = p.value)
+}
+hr_tabel(fit_s1)
+hr_tabel(fit_s2)
+hr_tabel(fit_s3)
+```
+
+## 2.4 Cox-model als gevoeligheidsanalyse (gecorrigeerde variant)
+
+```{r}
+#| label: surv-cox
+fit_cox <- coxme(
+  Surv(jaar, jaar_volgend, dood) ~ essenmijt_aanwezig + omtrek_s +
+    waterbeschikbaarheid + (1 | proefvlak),
+  data = surv_cc
+)
+fit_cox
+
+cox_tabel <- tibble(
+  term = names(fixef(fit_cox)),
+  HR   = exp(fixef(fit_cox)),
+  se   = sqrt(diag(vcov(fit_cox))),
+  ondergrens = exp(fixef(fit_cox) - 1.96 * se),
+  bovengrens = exp(fixef(fit_cox) + 1.96 * se)
+)
+cox_tabel
+```
+
+## 2.5 Gevoeligheid: zonder 2024
+
+De mijtscore van 2024 lijkt onbetrouwbaar (zie 0.2). Intervallen die in 2024 starten of eindigen worden hier weggelaten.
+
+```{r}
+#| label: surv-zonder2024
+surv_cc_24 <- surv_cc |> filter(jaar != 2024, jaar_volgend != 2024)
+
+fit_s1_24 <- glmmTMB(update(f_basis, . ~ . + essenmijt_aanwezig),
+                     family = binomial(link = "cloglog"), data = surv_cc_24)
+hr_tabel(fit_s1_24)
+```
+
+# 3. Trendmodel voor bladverlies
+
+## 3.1 Data
+
+Enkel waarnemingen tot en met het sterftejaar. Alle modellen draaien op **dezelfde** dataset (`ana_lag`), zodat `anova()` en `AIC()` geldig zijn.
+
+```{r}
+#| label: trend-data
+ana <- df |>
+  filter(!na_dood) |>
+  mutate(
+    y        = bladverlies / 100,                 # ordbeta: geen transformatie nodig
+    cjaar    = jaar - min(jaar),
+    fjaar    = factor(jaar, levels = min(jaar):max(jaar)),
+    omtrek_s = as.numeric(scale(log(omtrek)))
+  )
+
+ana_lag <- ana |>
+  drop_na(omtrek_s, mijt_vorig, druk_gem, druk_afw_vorig)
+
+c(n_ana = nrow(ana), n_ana_lag = nrow(ana_lag),
+  bomen = n_distinct(ana_lag$boom_id), plots = n_distinct(ana_lag$proefvlak))
+```
+
+`fjaar` heeft alle 12 jaren als niveaus. Daardoor modelleert `ar1()` de correlatie over de gap van 2024 correct (rho^2 voor 2023 -> 2025).
+
+## 3.2 Modellen
+
+Gemeenschappelijke random-effectstructuur: random intercept en (ongecorreleerde) random jaar-slope per proefvlak, plus AR(1) per boom.
+Bij convergentieproblemen: laat `(0 + cjaar | proefvlak)` weg.
+
+```{r}
+#| label: trend-modellen
+re <- ~ . + (1 | proefvlak) + (0 + cjaar | proefvlak) + ar1(fjaar + 0 | boom_id)
+
+fit_t <- function(formula_fixed) {
+  glmmTMB(update(formula_fixed, re), family = ordbeta(), data = ana_lag)
+}
+
+# A: lineaire trend
+fit_tA <- fit_t(y ~ cjaar + waterbeschikbaarheid + omtrek_s)
+# B: niet-lineaire trend
+fit_tB <- fit_t(y ~ ns(jaar, 3) + waterbeschikbaarheid + omtrek_s)
+# C: trend verschilt per waterbeschikbaarheid
+fit_tC <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s)
+# D: + mijt (boom, vorig meetjaar) en gemiddelde mijtdruk van het plot
+fit_tD <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s +
+                  mijt_vorig + druk_gem)
+# E: D + binnen-plot afwijking van de mijtdruk (vorig meetjaar)
+fit_tE <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s +
+                  mijt_vorig + druk_gem + druk_afw_vorig)
+# F: mijtdruk gaat samen met een andere trend (zoals max_essenmijt_druk:cjaar vroeger)
+fit_tF <- fit_t(y ~ ns(jaar, 3) * waterbeschikbaarheid + omtrek_s +
+                  mijt_vorig + druk_gem + druk_afw_vorig + cjaar:druk_gem)
+
+AIC(fit_tA, fit_tB, fit_tC, fit_tD, fit_tE, fit_tF)
+
+anova(fit_tA, fit_tB)   # is niet-lineariteit nodig?
+anova(fit_tB, fit_tC)   # verschilt het verloop per waterbeschikbaarheid?
+anova(fit_tC, fit_tD)   # mijt (boom + plot)
+anova(fit_tD, fit_tE)   # binnen-plot variatie
+anova(fit_tE, fit_tF)   # interactie mijtdruk x tijd
+```
+
+Kies hieronder het finale model op basis van bovenstaande toetsen en AIC (toets bij voorkeur een vooraf bepaalde set modellen in plaats van stapsgewijs te schrappen).
+
+```{r}
+#| label: trend-final
+fit_fin <- fit_tE     # <- pas aan na het bekijken van de vergelijking hierboven
+summary(fit_fin)
+VarCorr(fit_fin)
+check_collinearity(fit_fin)
+```
+
+## 3.3 Diagnostiek (DHARMa)
+
+```{r}
+#| label: trend-diagnostiek
+sim <- simulateResiduals(fit_fin, n = 500)
+plot(sim)
+testDispersion(sim)
+try(plotResiduals(sim, ana_lag$fjaar, xlab = "Jaar"))
+plotResiduals(sim, ana_lag$waterbeschikbaarheid, xlab = "Waterbeschikbaarheid")
+
+# Resterende temporele autocorrelatie per boom (gemiddeld over bomen)
+sim_boom <- recalculateResiduals(sim, group = ana_lag$boom_id)
+```
+
+## 3.4 Voorspellingen
+
+```{r}
+#| label: trend-predicties
+pred_tijd <- ggpredict(fit_fin, terms = c("jaar [2014:2025]", "waterbeschikbaarheid"))
+plot(pred_tijd) +
+  labs(x = "Jaar", y = "Bladverlies (aandeel)", colour = "Water",
+       title = "Verloop van bladverlies bij levende en net-gestorven bomen")
+
+pred_mijt <- ggpredict(fit_fin, terms = c("druk_gem [0:0.5 by=0.05]"))
+plot(pred_mijt) +
+  labs(x = "Gemiddelde mijtdruk van het plot", y = "Bladverlies (aandeel)")
+
+pred_mijt_boom <- ggpredict(fit_fin, terms = "mijt_vorig [0,1]")
+pred_mijt_boom
+```
+
+## 3.5 Gevoeligheidsanalyses
+
+```{r}
+#| label: trend-gevoeligheid
+# (1) Gewone beta op levende bomen (bladverlies 2-99 %, dus geen transformatie)
+ana_levend <- ana_lag |> filter(bladverlies < 100)
+fit_beta <- update(fit_fin, data = ana_levend, family = beta_family(link = "logit"))
+summary(fit_beta)
+
+# (2) Zonder 2024 (mijtscore verdacht, slechts 15 plots)
+ana_zonder24 <- ana_lag |> filter(jaar != 2024)
+fit_z24 <- update(fit_fin, data = ana_zonder24)
+summary(fit_z24)
+
+# (3) Plotniveau bodemcovariaten (weinig power: 29 plots; enkel verkennend)
+fit_bodem <- update(fit_fin, . ~ . + drainagegroep)
+anova(fit_fin, fit_bodem)
+```
+
+Optioneel (alternatief voor `ns(jaar, 3)`): een GAM met `mgcv` en een AR(1)-fout via `bam(..., rho = , AR.start = )` of random effects `s(boom_id, bs = "re")`, bijvoorbeeld:
+
+```{r}
+#| label: trend-mgcv
+#| eval: false
+library(mgcv)
+fit_gam <- bam(
+  y ~ s(jaar, k = 5, by = waterbeschikbaarheid) + waterbeschikbaarheid + omtrek_s +
+    mijt_vorig + druk_gem +
+    s(proefvlak, bs = "re") + s(boom_id, bs = "re"),
+  family = betar(link = "logit"),
+  data = ana_levend,   # betar kan 0/1 niet aan: enkel levende bomen
+  discrete = TRUE
+)
+summary(fit_gam)
+```
+
+# 4. Interpretatie en beperkingen
+
+- **Het mijteffect op sterfte** moet gelezen worden uit sectie 2.3. Vergelijk model (a) en (c): als het effect verdwijnt na correctie voor bladverlies, loopt het effect via de kroonconditie.
+- **Beperkte power voor plotniveau-effecten**: 29 proefvlakken, waarvan 4 in de categorie `overige`. Bodem- en watereffecten zijn plot-effecten en moeten zo behandeld worden (random effect + slope).
+- **Observationeel**: mijt is niet gerandomiseerd; plots met mijt verschillen ook op andere vlakken (leeftijd, boomsoortmenging, standplaats).
+- **Ontbrekende gegevens** (2024 deels, 2025 mijt grotendeels) zijn niet random en worden hier via gevoeligheidsanalyses afgedekt, niet opgelost.
+- **Sterfte en bladverlies zijn gekoppelde processen**; een gezamenlijk model (joint model) is de logische vervolgstap als dat een vraag wordt, maar valt buiten dit document.

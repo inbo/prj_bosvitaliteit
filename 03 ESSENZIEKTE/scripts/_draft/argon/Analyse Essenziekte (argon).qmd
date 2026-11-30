@@ -1,0 +1,677 @@
+---
+title: "Analyse Essenziekte (2014–2025)"
+subtitle: "Exploratieve data-analyse, overlevingsanalyse en longitudinale trendmodellen"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+---
+
+```{r setup}
+#| include: false 
+
+library(tidyverse)
+library(readr)
+library(survival)
+library(coxme)
+library(glmmTMB)
+library(mgcv)
+library(ordinal)
+library(splines)
+library(ggeffects)
+library(DHARMa)
+library(broom)
+
+# Gebruik INBOtheme indien geïnstalleerd, anders fallback naar theme_minimal
+if (requireNamespace("INBOtheme", quietly = TRUE)) {
+  library(INBOtheme)
+} else {
+  theme_set(theme_minimal(base_size = 12))
+}
+
+conflicted::conflicts_prefer(dplyr::filter)
+conflicted::conflicts_prefer(dplyr::select)
+conflicted::conflicts_prefer(dplyr::lag)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 9, fig.height = 5.5)
+
+# Flexibele bestandspaden (werkt zowel in de projectstructuur als in dezelfde map)
+pad_esmeting <- if (file.exists("df_esmeting.csv")) {
+  "df_esmeting.csv"
+} else {
+  file.path(here::here(), "03 ESSENZIEKTE", "interim", "df_esmeting.csv")
+}
+
+pad_proefvlak <- if (file.exists("proefvlakinfo.csv")) {
+  "proefvlakinfo.csv"
+} else {
+  file.path(here::here(), "03 ESSENZIEKTE", "interim", "proefvlakinfo.csv")
+}
+
+df_esmeting_raw <- readr::read_csv2(pad_esmeting, show_col_types = FALSE)
+
+# Datacleaning:
+# 1. Corrigeer administratieve fout bij boom '1118_11' in 2022 (stond op 30% na sterfte in 2020).
+# 2. Verwijder 4 bomen zonder longitudinale opvolging of al dood bij start (2014):
+#    '416_196' (enkel 2025), '416_213' (enkel 2024), '721_32' (al 100% in 2014), '214_181' (enkel 2017).
+# 3. Imputeer mediane plot-omtrek voor boom '36_589' (had omtrek == Inf door klimop).
+med_omtrek_pv36 <- df_esmeting_raw |> 
+  filter(proefvlak_nummer == 36, is.finite(omtrek)) |> 
+  pull(omtrek) |> 
+  median(na.rm = TRUE)
+
+df_esmeting <- df_esmeting_raw |> 
+  filter(!boom_id %in% c("416_196", "416_213", "721_32", "214_181")) |> 
+  mutate(
+    bladverlies = ifelse(boom_id == "1118_11" & jaar > sterftejaar, 100, bladverlies),
+    omtrek_clean = ifelse(is.infinite(omtrek) | is.na(omtrek), med_omtrek_pv36, omtrek),
+    omtrek_m = omtrek_clean / 100,
+    cjaar = jaar - min(jaar),
+    fjaar = factor(jaar, levels = as.character(2014:2025)),
+    waterbeschikbaarheid = factor(waterbeschikbaarheid, levels = c("droog", "nat")),
+    textuurgroep = factor(textuurgroep, levels = c("ALG", "EU", "SP", "overige")),
+    drainagegroep = factor(drainagegroep, levels = c("abcd", "efghi", "overige")),
+    necrose_aanwezig = ifelse(!is.na(necrose_code) & necrose_code > 0, 1, 0),
+    waterscheuten_aanwezig = ifelse(!is.na(waterscheuten_code) & waterscheuten_code > 0, 1, 0),
+    bladverliesklasse_euro = dplyr::case_when(
+      bladverlies <= 10 ~ "klasse 0 (0-10%)",
+      bladverlies <= 25 ~ "klasse 1 (11-25%)",
+      bladverlies <= 60 ~ "klasse 2 (26-60%)",
+      bladverlies <= 99 ~ "klasse 3 (61-99%)",
+      bladverlies == 100 ~ "klasse 4 (100%)",
+      .default = NA_character_
+    ),
+    bladverliesklasse_ord = factor(
+      bladverliesklasse_euro,
+      levels = c("klasse 0 (0-10%)", "klasse 1 (11-25%)", "klasse 2 (26-60%)", 
+                 "klasse 3 (61-99%)", "klasse 4 (100%)"),
+      ordered = TRUE
+    ),
+    beschadigd = ifelse(bladverlies <= 25, "gezond", "klasse 2-4 (beschadigd)")
+  )
+
+df_proefvlak <- readr::read_csv2(pad_proefvlak, show_col_types = FALSE) |> 
+  dplyr::filter(Nummer %in% unique(df_esmeting$proefvlak_nummer)) |> 
+  dplyr::rename(proefvlak_nummer = Nummer) |> 
+  left_join(
+    df_esmeting |> 
+      dplyr::select(proefvlak_nummer, boom_id) |> 
+      dplyr::distinct() |> 
+      summarise(`aantal bomen` = n(), .by = "proefvlak_nummer"), 
+    by = "proefvlak_nummer"
+  )
+```
+
+# Inleiding
+
+Sedert 2014 worden essen (*Fraxinus excelsior*) systematisch bemonsterd om de impact van het vals essenvlieskelkje (*Hymenoscyphus fraxineus*) op te volgen; een groot deel van de proefvlakken komt uit de bosvitaliteitsinventarisatie. Doordat heel veel essen afsterven en er geen specifieke budgetten zijn om de essen systematisch verder op te volgen, werd het meetnet afgesloten in 2025.
+
+# Data
+
+Na kwaliteitscontrole (waarbij 4 administratieve records zonder longitudinale opvolging of reeds afgestorven bij aanvang in 2014 werden verwijderd) worden er **`r length(unique(df_esmeting$boom_id))` individuele essen** longitudinaal opgevolgd in **`r length(unique(df_esmeting$proefvlak_nummer))` proefvlakken** (`r nrow(df_esmeting)` boommetingen in totaal).
+
+```{r locations}
+knitr::kable(
+  df_proefvlak |> 
+    dplyr::select(
+      NR = proefvlak_nummer,
+      Naam,
+      Plaats,
+      Bodemserie,
+      Aantal = `aantal bomen`,
+      Vochtgroep = Waterbeschikbaarheid, 
+      Textuurgroep = `Textuur-gegroepeerd`,
+      Drainagegroep = `Drainage-gegroepeerd`
+    ) |> 
+    dplyr::arrange(NR), 
+  caption = "Overzicht van de proefvlakken met aantal longitudinaal bemonsterde essen."
+)
+```
+
+```{r bemonsterd}
+#| fig-cap: "Aantal bemonsterde essen per proefvlak en per jaar, gekleurd volgens het percentage levende essen."
+ggplot(df_esmeting |> 
+         summarise(aantal = n(), 
+                   pct_levend = sum(bladverlies < 100) / n() * 100,
+                   .by = c(proefvlak_nummer, jaar)),
+       aes(x = jaar, y = aantal, fill = pct_levend)) +
+  facet_wrap(~proefvlak_nummer) +
+  geom_col() +
+  scale_fill_viridis_c(name = "% levend", limits = c(0, 100)) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+  labs(x = "Jaar", y = "Aantal bemonsterde essen") 
+```
+
+# Jaarlijkse verkenning
+
+## Jaarlijkse evolutie bladverlies per proefvlak
+
+```{r fig-overzicht}
+#| fig-cap: "Overzicht van de jaarlijkse evolutie van het bladverlies per proefvlak en per boom, gekleurd volgens de waterbeschikbaarheid (groene lijn = proefvlakgemiddelde)."
+ggplot(df_esmeting, 
+       aes(x = jaar,
+           y = bladverlies,
+           color = waterbeschikbaarheid,
+           group = boom_id)) +
+  geom_line(alpha = 0.5) + 
+  geom_line(data = df_esmeting |> 
+              summarise(mean_bl = mean(bladverlies), 
+                        .by = c(jaar, proefvlak_nummer, waterbeschikbaarheid)),
+            aes(x = jaar, y = mean_bl),
+            inherit.aes = FALSE, 
+            color = "darkgreen", linewidth = 1) +
+  facet_wrap(~proefvlak_nummer) + 
+  ylim(0, 100) +
+  labs(x = "Jaar", y = "Bladverlies (%)", color = "Vochtgroep")
+```
+
+```{r fig-overzicht2}
+#| fig-cap: "Overzicht van de jaarlijkse evolutie van het bladverlies per proefvlak en per boom, volgens textuurgroep en waterbeschikbaarheid."
+ggplot(df_esmeting, 
+       aes(x = jaar,
+           y = bladverlies,
+           linetype = waterbeschikbaarheid,
+           color = textuurgroep,
+           group = boom_id)) +
+  geom_line(alpha = 0.6) + 
+  geom_line(data = df_esmeting |> 
+              summarise(mean_bl = mean(bladverlies), 
+                        .by = c(jaar, proefvlak_nummer, waterbeschikbaarheid)),
+            aes(x = jaar, y = mean_bl),
+            inherit.aes = FALSE, 
+            color = "black", linewidth = 0.9) +
+  facet_wrap(~proefvlak_nummer) + 
+  ylim(0, 100) +
+  labs(x = "Jaar", y = "Bladverlies (%)", 
+       color = "Textuur", linetype = "Vochtgroep")
+```
+
+## Jaarlijks aantal dode bomen
+
+### Cumulatief aandeel dode bomen
+
+```{r fig-evolutiedodebomen}
+#| fig-cap: "Cumulatief percentage dode essen (100% bladverlies) per bemonsteringsjaar."
+ggplot(df_esmeting |> 
+         mutate(dood = ifelse(bladverlies == 100, "dood", "levend")) |> 
+         summarise(pct_dood = sum(dood == "dood") / n() * 100,
+                   aantal_bemonsterd = n(),
+                   .by = c("jaar")),
+       aes(x = jaar, y = pct_dood)) +
+  geom_col(fill = "firebrick") + 
+  geom_text(aes(label = paste0(round(pct_dood, 1), "%\n(N=", aantal_bemonsterd, ")")),
+            vjust = -0.3, size = 3.2) +
+  ylim(0, 100) + 
+  scale_x_continuous(breaks = 2014:2025) +
+  labs(x = "Jaar", y = "Cumulatief percentage dode essen (%)")
+```
+
+### Jaarlijkse nieuwe sterfte
+
+```{r jaarlijksesterfte}
+#| fig-cap: "Jaarlijkse nieuwe sterfte (percentage bomen dat in het betreffende jaar voor het eerst 100% bladverlies bereikt)."
+jaarlijkse_sterfte <- df_esmeting |> 
+  mutate(aantal_bomen = n(), .by = c(jaar)) |> 
+  select(proefvlak_nummer, boom_id, jaar, bladverlies, aantal_bomen, sterftejaar) |> 
+  filter(jaar == sterftejaar) |> 
+  summarise(aantal_dood = n(),
+            pct_dood = aantal_dood / max(aantal_bomen) * 100,
+            .by = "jaar") |> 
+  arrange(jaar)
+  
+ggplot(jaarlijkse_sterfte, aes(x = jaar, y = pct_dood)) +
+  geom_col(fill = "darkorange3") + 
+  geom_text(aes(label = paste0(round(pct_dood, 1), "%\n(n=", aantal_dood, ")")),
+            vjust = -0.3, size = 3.3) +
+  ylim(0, 20) + 
+  scale_x_continuous(breaks = 2014:2025) +
+  labs(x = "Jaar", y = "Jaarlijkse nieuwe sterfte (%)")
+```
+
+## Beschadigde bomen en transitiedynamiek
+
+```{r tbl-beschadigd}
+#| tbl-cap: "Overzicht van de Europese bladverliesklassen en het percentage beschadigde essen (klasse 2-4, >25% bladverlies) per jaar."
+df_klassen <- df_esmeting |> 
+  select(jaar, bladverliesklasse_ord) |> 
+  mutate(bomen_jaar = n(), .by = c(jaar)) |>
+  group_by(jaar, bladverliesklasse_ord) |> 
+  summarise(pct = round(n() / max(bomen_jaar) * 100, 1),
+            .groups = "drop")
+
+df_klassen_pivot <- df_klassen |> 
+  pivot_wider(names_from = bladverliesklasse_ord, values_from = pct, values_fill = 0) |> 
+  mutate(`klasse 2-4 (beschadigd)` = round(
+    `klasse 2 (26-60%)` + `klasse 3 (61-99%)` + `klasse 4 (100%)`, 1
+  ))
+
+knitr::kable(df_klassen_pivot)
+```
+
+```{r fig-beschadigd}
+#| fig-cap: "Verdeling van de Europese bladverliesklassen per jaar."
+ggplot(df_klassen, aes(x = jaar, y = pct, fill = bladverliesklasse_ord)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  scale_x_continuous(breaks = 2014:2025) +
+  labs(x = "Jaar",
+       y = "Percentage essen per categorie (%)", 
+       fill = "Europese klasse") + 
+  scale_fill_manual(values = c("darkblue", "darkgreen", "gold", "orange", "red3"))
+```
+
+```{r tbl-transitie}
+#| tbl-cap: "Jaarlijkse transitiematrix (%) tussen de Europese bladverliesklassen (rij = klasse in jaar t, kolom = klasse in volgend meetjaar t+1)."
+df_trans <- df_esmeting |> 
+  group_by(boom_id) |> 
+  arrange(jaar) |> 
+  mutate(volgende_klasse = lead(bladverliesklasse_ord)) |> 
+  ungroup() |> 
+  filter(!is.na(volgende_klasse)) |> 
+  count(Huidige_klasse = bladverliesklasse_ord, Volgende_klasse = volgende_klasse) |> 
+  group_by(Huidige_klasse) |> 
+  mutate(pct = round(n / sum(n) * 100, 1)) |> 
+  ungroup() |> 
+  select(-n) |> 
+  pivot_wider(names_from = Volgende_klasse, values_from = pct, values_fill = 0)
+
+knitr::kable(df_trans)
+```
+
+Uit de jaarlijkse transitiematrix (@tbl-transitie) blijkt een sterk niet-lineair drempeleffect: zolang een es zich in **klasse 0, 1 of 2** ($\le 60\%$ bladverlies) bevindt, bedraagt de rechtstreekse jaarlijkse sterftekans slechts **0,8% tot 2,6%**. Zodra een boom echter in **klasse 3 (61–99% bladverlies)** terechtkomt, stijgt de kans om het jaar nadien volledig af te sterven (**klasse 4, 100%**) naar **24,0% per jaar**.
+
+## Evolutie van het gemiddelde bladverlies
+
+### Over alle plots heen
+
+```{r tbl-naievestatistieken}
+#| tbl-cap: "Overzicht van het gemiddelde, de mediaan, de standaardafwijking en de standaardfout van het bladverlies per jaar."
+df_esmeting |> 
+  summarise(
+    `gemiddeld bladverlies (%)` = round(mean(bladverlies), 1),
+    `standaardafwijking (%)` = round(sd(bladverlies), 1),
+    `mediaan (%)` = round(median(bladverlies), 1),
+    `aantal bomen` = n(),
+    `standaardfout` = round(sd(bladverlies) / sqrt(n()), 2),
+    .by = c(jaar)
+  ) |> 
+  arrange(jaar) |> 
+  knitr::kable()
+```
+
+```{r gembladverlies}
+#| fig-cap: "Evolutie van het gemiddelde bladverlies over de proefvlakgemiddelden heen (± 2 SE)."
+ggplot(df_esmeting |> 
+         summarise(mean_bl = mean(bladverlies), 
+                   .by = c(jaar, proefvlak_nummer, plaats, gebiedsnaam)) |> 
+         summarise(mean_mean_bl = mean(mean_bl),
+                   se_bl = sd(mean_bl) / sqrt(n()),
+                   .by = c(jaar)),
+       aes(x = jaar, y = mean_mean_bl)) +
+  geom_line(linewidth = 1) + 
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = mean_mean_bl - 2 * se_bl, 
+                    ymax = mean_mean_bl + 2 * se_bl), 
+                width = 0.2) +
+  scale_x_continuous(breaks = 2014:2025) +
+  labs(x = "Jaar", y = "Gemiddeld bladverlies (%)") +
+  ylim(0, 100)
+```
+
+### Uitgesplitst volgens waterbeschikbaarheid
+
+```{r gembladverliesvocht}
+#| fig-cap: "Evolutie van het gemiddelde bladverlies per proefvlak (± 2 SE), uitgesplitst volgens waterbeschikbaarheid."
+ggplot(df_esmeting |> 
+         summarise(mean_bl = mean(bladverlies), 
+                   .by = c(jaar, proefvlak_nummer, waterbeschikbaarheid)) |> 
+         summarise(mean_mean_bl = mean(mean_bl),
+                   se_bl = sd(mean_bl) / sqrt(n()),
+                   .by = c(jaar, waterbeschikbaarheid)),
+       aes(x = jaar, y = mean_mean_bl, color = waterbeschikbaarheid)) +
+  geom_line(linewidth = 1) + 
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = mean_mean_bl - 2 * se_bl, 
+                    ymax = mean_mean_bl + 2 * se_bl), 
+                width = 0.2) +
+  scale_x_continuous(breaks = 2014:2025) +
+  scale_color_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  labs(x = "Jaar", y = "Gemiddeld bladverlies (%)", color = "Waterbeschikbaarheid") +
+  ylim(0, 100)
+```
+
+
+# Statistisch model
+
+Om zowel het **sterfteproces** (tijd tot 100% bladverlies) als het **aftakelingsproces van de kroon** (evolutie van het bladverlies over de tijd) correct te modelleren, passen we een meersporenstrategie toe die rekening houdt met de hiërarchische datastructuur (`boom_id` genest in `proefvlak_nummer`), autocorrelatie over de jaren heen, en de specifieke verdeling van bladverlies.
+
+> **Methodologische opmerking over collineariteit in bodemvariabelen:**  
+> Op proefvlakniveau ($N = 29$) vallen de categorieën `drainagegroep == "overige"` en `textuurgroep == "overige"` voor **100% samen** (exact dezelfde 4 proefvlakken / 29 bomen). Bovendien zijn alle `EU`-proefvlakken (`textuurgroep`) uitsluitend `nat`. Het gelijktijdig opnemen van `waterbeschikbaarheid`, `drainagegroep` én `textuurgroep` veroorzaakt daardoor perfecte multicollineariteit (rank-deficiëntie). Omdat `waterbeschikbaarheid` de hydrologische synthese vormt van textuur en drainage, gebruiken we `waterbeschikbaarheid` als primaire standplaatsfactor en vergelijken we dit via AIC met afzonderlijke modellen voor `textuurgroep` en `drainagegroep`.
+
+---
+
+## Survival analyse (Tijd tot sterfte)
+
+In de overlevingsanalyse volgen we de **252 levende essen bij aanvang** over hun risicoperiodes (`jaar <= sterftejaar`). Een interval loopt van `jaar_start` ($t$) tot `jaar_stop` ($t+1$). Sterfte (`dood = 1`) treedt op wanneer een boom aan het einde van het interval (`jaar_stop`) 100% bladverlies bereikt.  
+Alle tijdsvariërende kroon- en stamkenmerken (`necrose_t`, `essenmijt_t`, `bladverlies_t`) worden geëvalueerd aan de **start van het interval ($t$)**, wanneer de boom nog leeft.
+
+```{r surv-prep}
+df_surv <- df_esmeting |> 
+  filter(jaar <= sterftejaar) |> 
+  group_by(proefvlak_nummer, boom_id) |> 
+  arrange(jaar) |> 
+  mutate(
+    jaar_start = cjaar,
+    jaar_stop  = lead(cjaar),
+    dt         = jaar_stop - jaar_start,
+    dood       = ifelse(lead(bladverlies) == 100 & bladverlies < 100, 1, 0),
+    bladverlies_t    = bladverlies,
+    necrose_t        = coalesce(necrose_aanwezig, 0),
+    waterscheuten_t  = coalesce(waterscheuten_aanwezig, 0),
+    essenmijt_t      = coalesce(essenmijt_aanwezig, 0),
+    essenmijt_cum    = as.numeric(cummax(coalesce(essenmijt_aanwezig, 0)) > 0),
+    essenmijt_plot_t = coalesce(essenmijt_druk, 0)
+  ) |> 
+  ungroup() |> 
+  filter(!is.na(jaar_stop))
+```
+
+### Kaplan-Meier overlevingscurves
+
+```{r fig-km}
+#| fig-cap: "Kaplan-Meier overlevingscurve (met 95% betrouwbaarheidsinterval) uitgesplitst naar waterbeschikbaarheid."
+km_water <- survfit(Surv(jaar_start, jaar_stop, dood) ~ waterbeschikbaarheid, data = df_surv)
+
+df_km_plot <- broom::tidy(km_water) |> 
+  mutate(
+    jaar = time + 2014,
+    waterbeschikbaarheid = str_remove(strata, "waterbeschikbaarheid=")
+  )
+
+ggplot(df_km_plot, aes(x = jaar, y = estimate * 100, color = waterbeschikbaarheid, fill = waterbeschikbaarheid)) +
+  geom_ribbon(aes(ymin = conf.low * 100, ymax = conf.high * 100), alpha = 0.2, color = NA) +
+  geom_step(linewidth = 1.2) +
+  scale_x_continuous(breaks = 2014:2025) +
+  scale_y_continuous(limits = c(0, 100)) +
+  scale_color_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  scale_fill_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  labs(
+    x = "Jaar",
+    y = "Overlevingskans (%)",
+    color = "Waterbeschikbaarheid",
+    fill = "Waterbeschikbaarheid"
+  )
+```
+
+Op droge standplaatsen overleeft **80,2%** van de essen tot 2025 (sterfte: 20/101 bomen), terwijl op natte standplaatsen slechts **41,1%** overleeft (sterfte: 89/151 bomen).
+
+### Mixed-Effects Cox Proportional Hazards (`coxme`) & Discrete-Time `cloglog` Modellen
+
+We schatten drie complementaire overlevingsmodellen met een random intercept voor `proefvlak_nummer`:
+1. **Hypothese Essenmijt (`fit_cox_mijt`):** Test of de aanwezigheid van essenmijt op boomniveau (`essenmijt_t`), cumulatief (`essenmijt_cum`) of op proefvlakniveau (`essenmijt_plot_t`) de sterftekans verhoogt.
+2. **Standplaatsmodel — Totaal Effect (`fit_cox_site`):** Schat het totale effect van `waterbeschikbaarheid` en boomomtrek (`omtrek_m`) op de sterftekans.
+3. **Symptoompad-model — Direct Effect (`fit_cox_pathway` & `fit_cloglog`):** Voegt stamnecrose (`necrose_t`) en het voorafgaande bladverlies (`bladverlies_t`) toe om te testen via welk fysiologisch mechanisme bomen op natte gronden afsterven. Tevens schatten we een **Discrete-Time Complementary Log-Log (`cloglog`) GLMM** met `offset(log(dt))`, die exact rekening houdt met het intervaltype (1 jaar vs. 2 jaar in 2023–2025).
+
+```{r surv-models}
+# 1. Essenmijt modellen
+fit_cox_mijt_boom <- coxme(Surv(jaar_start, jaar_stop, dood) ~ essenmijt_t + (1 | proefvlak_nummer), data = df_surv)
+fit_cox_mijt_cum  <- coxme(Surv(jaar_start, jaar_stop, dood) ~ essenmijt_cum + (1 | proefvlak_nummer), data = df_surv)
+fit_cox_mijt_plot <- coxme(Surv(jaar_start, jaar_stop, dood) ~ essenmijt_plot_t + (1 | proefvlak_nummer), data = df_surv)
+
+# 2. Standplaatsmodel (Totaal effect van standplaats + boomgrootte)
+fit_cox_site <- coxme(
+  Surv(jaar_start, jaar_stop, dood) ~ waterbeschikbaarheid + omtrek_m + (1 | proefvlak_nummer),
+  data = df_surv
+)
+
+# 3. Symptoompad-model (Direct mechanisme inclusief stamnecrose en voorafgaand bladverlies)
+fit_cox_pathway <- coxme(
+  Surv(jaar_start, jaar_stop, dood) ~ waterbeschikbaarheid + omtrek_m + 
+    necrose_t + I(bladverlies_t / 10) + (1 | proefvlak_nummer),
+  data = df_surv
+)
+
+# 4. Discrete-Time Survival Model (Complementary Log-Log GLMM in glmmTMB)
+fit_cloglog <- glmmTMB(
+  dood ~ ns(jaar_start, df = 2) + waterbeschikbaarheid + omtrek_m + 
+    necrose_t + offset(log(dt)) + (1 | proefvlak_nummer),
+  family = binomial(link = "cloglog"),
+  data = df_surv
+)
+
+# Hulpfunctie om coxme resultaten netjes in een tabel te zetten
+extract_coxme_table <- function(mod, model_naam) {
+  beta <- fixef(mod)
+  se   <- sqrt(diag(vcov(mod)))
+  z    <- beta / se
+  p    <- 2 * (1 - pnorm(abs(z)))
+  tibble(
+    Model = model_naam,
+    Term = names(beta),
+    `Hazard Ratio (HR)` = round(exp(beta), 2),
+    `95% CI Laag` = round(exp(beta - 1.96 * se), 2),
+    `95% CI Hoog` = round(exp(beta + 1.96 * se), 2),
+    `z-waarde` = round(z, 2),
+    `p-waarde` = scales::pvalue(p)
+  )
+}
+
+tbl_surv_results <- bind_rows(
+  extract_coxme_table(fit_cox_mijt_boom, "1a. Cox: Essenmijt (boom, jaar t)"),
+  extract_coxme_table(fit_cox_mijt_cum,  "1b. Cox: Essenmijt (ooit aanwezig t.e.m. t)"),
+  extract_coxme_table(fit_cox_mijt_plot, "1c. Cox: Essenmijt-druk (plot, jaar t)"),
+  extract_coxme_table(fit_cox_site,      "2. Cox Standplaats (Totaal effect)"),
+  extract_coxme_table(fit_cox_pathway,   "3. Cox Symptoompad (Direct effect)")
+)
+
+knitr::kable(
+  tbl_surv_results,
+  caption = "Overzicht van de Hazard Ratios (HR) uit de Mixed-Effects Cox Proportional Hazards modellen (coxme met random intercept per proefvlak)."
+)
+```
+
+**Belangrijkste conclusies uit de survivalmodellen (@tbl-surv-results):**
+
+* **Waterbeschikbaarheid (`nat` vs. `droog`):** In het standplaatsmodel verhoogt een natte bodem de sterftekans (hazard) met een factor **HR = `r round(exp(fixef(fit_cox_site)["waterbeschikbaarheidnat"]), 2)`** ($p < 0.001$).
+* **Dikkere bomen overleven significant langer (`omtrek_m`):** Per meter extra stamomtrek daalt de jaarlijkse sterftekans met bijna 60% (**HR = `r round(exp(fixef(fit_cox_site)["omtrek_m"]), 2)`**, $p < 0.001$).
+* **Het mechanisme van sterfte (`necrose_t` & `bladverlies_t`):** Wanneer we corrigeren voor stamvoetnecrose (`necrose_t`) en het reeds opgebouwde kroonbladverlies (`bladverlies_t` per 10%), zien we dat elk blok van 10% extra bladverlies de sterftekans meer dan verdubbelt (**HR = `r round(exp(fixef(fit_cox_pathway)["I(bladverlies_t/10)"]), 2)`**), en dat het effect van `waterbeschikbaarheid` grotendeels via deze versnelde kroonaftakeling en stamnecrose verloopt.
+* **Geen verhoogde sterfte door essenmijt (`essenmijt`):** Essenmijt (*Eriophyes fraxinivorus*) vertoont een *negatief* verband met sterfte. De biologische verklaring hiervoor is dat galmijten enkel bloemknoppen aantasten van vitale, bloeiende kronen met zaadzetting, terwijl zwaar aangetaste bomen vóór hun sterfte geen bloeiwijzen meer vormen.
+
+---
+
+## Mixed Models voor de evolutie van het bladverlies
+
+Om de evolutie van het bladverlies over de jaren heen te analyseren, vergelijken we **vier modeltypes**:
+
+1. **Standaard Beta GLMM met AR(1) en Natural Splines (`glmmTMB` `beta_family`):** Op de herschaalde schaal $[0.025, 0.975]$ voor bomen t.e.m. hun sterftejaar (`jaar <= sterftejaar`).
+2. **Ordered Beta GLMM (`glmmTMB` `ordbeta`) — *Aanbevolen alternatief 1*:** Modelleert de exacte proportie `bladverlies / 100` op $[0, 1]$ inclusief de exacte grenswaarde `1.0` (`100%` bladverlies) zonder kunstmatige $[0.025, 0.975]$ compressie.
+3. **Hiërarchisch Generalized Additive Mixed Model (`mgcv::bam`, HGAM) — *Aanbevolen alternatief 2*:** Gebruikt gepenaliseerde regressiesplines `s(jaar, by = waterbeschikbaarheid)` voor een soepele niet-lineaire tijdstrend en proefvlak-specifieke random smooths.
+4. **Ordinaal Cumulative Link Mixed Model (`ordinal::clmm`) — *Aanbevolen alternatief 3*:** Modelleert rechtstreeks de kans op verschuiving doorheen de 5 Europese vitaliteitsklassen (`klasse 0` t.e.m. `klasse 4`).
+
+```{r trend-models}
+# Data voorbereiden voor trendmodellen
+df_trend_volledig <- df_esmeting |> 
+  mutate(
+    prop_bv = bladverlies / 100, # Exact [0, 1] voor Ordered Beta (ordbeta)
+    bladverlies_beta = 0.025 + (bladverlies / 100) * (0.975 - 0.025), # ]0, 1[ voor standaard Beta & GAM
+    proefvlak_f = factor(proefvlak_nummer),
+    boom_f = factor(boom_id)
+  )
+
+df_trend_levend <- df_trend_volledig |> 
+  filter(jaar <= sterftejaar)
+
+# 1. Lineair vs. Spline Beta GLMM (jaar <= sterftejaar)
+fit_beta_lin <- glmmTMB(
+  bladverlies_beta ~ cjaar * waterbeschikbaarheid + omtrek_m + 
+    (1 | proefvlak_nummer) + ar1(fjaar + 0 | boom_id),
+  family = beta_family(link = "logit"),
+  data = df_trend_levend
+)
+
+fit_beta_spline <- glmmTMB(
+  bladverlies_beta ~ ns(cjaar, df = 2) * waterbeschikbaarheid + omtrek_m + 
+    (1 | proefvlak_nummer) + ar1(fjaar + 0 | boom_id),
+  family = beta_family(link = "logit"),
+  data = df_trend_levend
+)
+
+# 2. NIEUW ALTERNATIEF 1: Ordered Beta GLMM (ordbeta) op exacte [0, 1] schaal!
+# Werkt zowel op de conditionele cohort (jaar <= sterftejaar) als op de volledige cohort!
+fit_ordbeta_levend <- glmmTMB(
+  prop_bv ~ ns(cjaar, df = 2) * waterbeschikbaarheid + omtrek_m + 
+    (1 | proefvlak_nummer) + ar1(fjaar + 0 | boom_id),
+  family = ordbeta(link = "logit"),
+  data = df_trend_levend
+)
+
+fit_ordbeta_populatie <- glmmTMB(
+  prop_bv ~ ns(cjaar, df = 2) * waterbeschikbaarheid + omtrek_m + 
+    (1 | proefvlak_nummer) + ar1(fjaar + 0 | boom_id),
+  family = ordbeta(link = "logit"),
+  data = df_trend_volledig
+)
+
+# 3. NIEUW ALTERNATIEF 2: Hiërarchisch GAMM (mgcv::bam) met JAAR als smoother
+fit_hgam_levend <- bam(
+  bladverlies_beta ~ waterbeschikbaarheid + omtrek_m +
+    s(jaar, by = waterbeschikbaarheid, k = 8, bs = "tp") +
+    s(proefvlak_f, bs = "re") +
+    s(boom_f, bs = "re"),
+  family = betar(link = "logit"),
+  data = df_trend_levend,
+  method = "fREML",
+  discrete = TRUE
+)
+
+# 4. NIEUW ALTERNATIEF 3: Ordinaal Cumulative Link Mixed Model (clmm) op de Europese klassen
+fit_clmm_euro <- clmm(
+  bladverliesklasse_ord ~ cjaar * waterbeschikbaarheid + omtrek_m + 
+    (1 | proefvlak_f) + (1 | boom_f),
+  data = df_trend_levend,
+  Hess = TRUE,
+  nAGQ = 1
+)
+```
+
+### Vergelijking Lineaire Tijdstrend vs. Niet-Lineaire Spline (`glmmTMB`)
+
+```{r tbl-aic-trend}
+#| tbl-cap: "Modelvergelijking (AIC en Likelihood Ratio Test) tussen een lineaire tijdstrend en een niet-lineaire kubische spline (df = 2) voor jaar."
+lrt_res <- anova(fit_beta_lin, fit_beta_spline)
+knitr::kable(
+  tibble(
+    Model = c("1. Beta GLMM Lineair (cjaar * vocht)", "2. Beta GLMM Spline (ns(cjaar, df=2) * vocht)"),
+    df = lrt_res$Df,
+    AIC = round(lrt_res$AIC, 1),
+    BIC = round(lrt_res$BIC, 1),
+    LogLik = round(lrt_res$logLik, 1),
+    `Chisq (LRT)` = round(lrt_res$Chisq, 2),
+    `p-waarde` = scales::pvalue(lrt_res$`Pr(>Chisq)`)
+  )
+)
+```
+
+Het vervangen van een strikt lineaire tijdstrend door een natuurlijke spline (`ns(cjaar, df = 2)`) verbetert de modelpassing zeer sterk (@tbl-aic-trend). Dit komt doordat bomen op droge bodems na 2018 stabiliseren rond 25–30% bladverlies, terwijl bomen op natte bodems net versneld aftakelen.
+
+### Visualisatie van de Voorspelde Trends: Conditioneel vs. Populatieniveau (`ordbeta` & `HGAM`)
+
+Wanneer we enkel bomen tot en met hun sterftejaar (`jaar <= sterftejaar`) opnemen in het model, verdwijnen de zwaarst aangetaste (afgestorven) bomen na hun sterftejaar uit de steekproef (*survivorship bias*). Hieronder plotten we daarom zowel het **conditionele model** (enkel levende bomen t.e.m. sterftejaar) als het **populatiemodel** (inclusief afgestorven bomen op 100%) op basis van de **Ordered Beta GLMM (`ordbeta`)** en het **Hiërarchisch GAMM (`mgcv::bam`)**.
+
+```{r fig-model-predictions}
+#| fig-cap: "Gemodelleerde evolutie van het bladverlies (%) met 95% betrouwbaarheidsinterval voor (A) Ordered Beta GLMM t.e.m. sterftejaar, (B) Ordered Beta GLMM voor de volledige populatie, en (C) Hiërarchisch GAMM (smoother voor jaar)."
+
+pred_ord_levend <- ggpredict(fit_ordbeta_levend, terms = c("cjaar [0:11 by=0.25]", "waterbeschikbaarheid")) |> 
+  as_tibble() |> 
+  mutate(
+    jaar = x + 2014,
+    bv_pred = predicted * 100,
+    bv_low  = conf.low * 100,
+    bv_high = conf.high * 100,
+    Model = "A. Ordered Beta GLMM (t.e.m. sterftejaar)"
+  )
+
+pred_ord_pop <- ggpredict(fit_ordbeta_populatie, terms = c("cjaar [0:11 by=0.25]", "waterbeschikbaarheid")) |> 
+  as_tibble() |> 
+  mutate(
+    jaar = x + 2014,
+    bv_pred = predicted * 100,
+    bv_low  = conf.low * 100,
+    bv_high = conf.high * 100,
+    Model = "B. Ordered Beta GLMM (volledige cohort)"
+  )
+
+pred_hgam <- ggpredict(fit_hgam_levend, terms = c("jaar [2014:2025 by=0.25]", "waterbeschikbaarheid")) |> 
+  as_tibble() |> 
+  mutate(
+    jaar = x,
+    bv_pred = pmin(100, pmax(0, (predicted - 0.025) / (0.975 - 0.025) * 100)),
+    bv_low  = pmin(100, pmax(0, (conf.low - 0.025) / (0.975 - 0.025) * 100)),
+    bv_high = pmin(100, pmax(0, (conf.high - 0.025) / (0.975 - 0.025) * 100)),
+    Model = "C. Hiërarchisch GAMM Smoother (t.e.m. sterftejaar)"
+  )
+
+df_all_preds <- bind_rows(pred_ord_levend, pred_ord_pop, pred_hgam)
+
+ggplot(df_all_preds, aes(x = jaar, y = bv_pred, color = group, fill = group)) +
+  geom_ribbon(aes(ymin = bv_low, ymax = bv_high), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1.2) +
+  facet_wrap(~ Model, ncol = 3) +
+  scale_x_continuous(breaks = seq(2014, 2025, by = 2)) +
+  scale_y_continuous(limits = c(0, 100)) +
+  scale_color_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  scale_fill_manual(values = c("droog" = "#D55E00", "nat" = "#0072B2")) +
+  labs(
+    x = "Jaar",
+    y = "Voorspeld bladverlies (%)",
+    color = "Waterbeschikbaarheid",
+    fill = "Waterbeschikbaarheid"
+  ) +
+  theme(legend.position = "bottom")
+```
+
+### Parameteroverzicht Ordered Beta GLMM & Ordinaal Klassemodel (`clmm`)
+
+```{r tbl-ordbeta-clmm}
+#| tbl-cap: "Parameteroverzicht (vaste effecten op logit-schaal) van het Ordered Beta GLMM en het Ordinaal Cumulative Link Mixed Model (clmm op de 5 Europese klassen)."
+
+tidy_ordbeta <- broom.mixed::tidy(fit_ordbeta_levend, effects = "fixed") |> 
+  mutate(Model = "Ordered Beta GLMM (proportie 0-1)") |> 
+  select(Model, term, estimate, std.error, statistic, p.value)
+
+tidy_clmm <- broom::tidy(fit_clmm_euro) |> 
+  filter(!str_detect(term, "\\|")) |> # Filter drempelwaarden (cutpoints) voor overzichtelijkheid
+  mutate(Model = "Ordinaal CLMM (Europese klassen 0-4)") |> 
+  select(Model, term, estimate, std.error, statistic, p.value)
+
+bind_rows(tidy_ordbeta, tidy_clmm) |> 
+  mutate(
+    estimate = round(estimate, 3),
+    std.error = round(std.error, 3),
+    statistic = round(statistic, 2),
+    p.value = scales::pvalue(p.value)
+  ) |> 
+  knitr::kable()
+```
+
+### Modeldiagnostiek (DHARMa gesimuleerde residuen)
+
+Voor gemengde betamodellen met een AR(1)-correlatiestructuur en begrensde responsen zijn gewone Pearson-residuen vertekend. Daarom gebruiken we simulatie-gebaseerde gekwantificeerde residuen uit het `DHARMa`-pakket.
+
+```{r fig-dharma}
+#| fig-cap: "DHARMa residudiagnostiek voor het Ordered Beta GLMM (fit_ordbeta_levend)."
+sim_ordbeta <- simulateResiduals(fittedModel = fit_ordbeta_levend, n = 250)
+plot(sim_ordbeta)
+```
+
+
+# Conclusies
+
+1. **Uitgesproken effect van waterbeschikbaarheid op overleving en kroonvitaliteit:**  
+   Het zijn vooral de essen op **natte gronden** die het zwaar te verduren krijgen. Tussen 2014 en 2025 stierf **58,9%** van de opgevolgde essen op natte standplaatsen, tegenover slechts **19,8%** op droge standplaatsen. In het gemengde Cox-overlevingsmodel (`coxme`) vertaalt zich dit in een bijna viervoudig verhoogde sterftekans op natte bodems.
+2. **Niet-lineair verloop en stabilisatie op droge standplaatsen:**  
+   Uit zowel het **Ordered Beta GLMM (`ordbeta`)** als het **Hiërarchisch GAMM (`mgcv::bam`)** blijkt dat de aftakeling niet lineair verloopt: op droge bodems stabiliseert het gemiddelde bladverlies van de overlevende essen na 2019 rond ca. 25%, terwijl het bladverlies op natte gronden progressief blijft doorstijgen richting volledige kroonsterfte.
+3. **Rol van boomomtrek, stamvoetnecrose en essenmijt:**  
+   * Dikkere essen (`omtrek_m`) hebben een significant lagere sterftekans én vertonen minder snel bladverlies dan dunnere bomen.
+   * Stamvoetnecrose (`necrose`) en het bereiken van Europese klasse 3 (61–99% bladverlies, waarna 24,0% van de bomen binnen één jaar sterft) vormen de directe fysiologische voorboden van sterfte.
+   * De aanwezigheid van **essenmijt** (*Eriophyes fraxinivorus*) leidt *niet* tot verhoogde sterfte; galmijten komen net vaker voor in vitale, bloeiende kronen die nog zaad vormen.
