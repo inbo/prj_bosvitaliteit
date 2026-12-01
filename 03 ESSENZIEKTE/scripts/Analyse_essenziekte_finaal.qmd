@@ -483,7 +483,8 @@ write_excel_csv2(
 tot_n_essen <- length(unique(df_es_eda$boom_id))
 tot_n_essen_jaar <- df_es_eda |> 
   group_by(jaar) |> 
-  summarise(tot_n_essen = n_distinct(boom_id)) |> 
+  summarise(tot_n_essen = n_distinct(boom_id),
+            tot_plots = n_distinct(proefvlak_nummer)) |> 
   arrange(jaar)
 
 
@@ -523,7 +524,7 @@ ggsave(
 pdata <- df_esmeting |>
   group_by(proefvlak_nummer, jaar) |>
   summarize(gem_bladverlies_a = mean(bladverlies),
-            gem_bladverlies_t = mean(bladverlies[behoud == TRUE]))
+            gem_bladverlies_t = mean(bladverlies[in_eda == TRUE]))
 
 ggplot(pdata, aes(x = jaar)) +
   geom_point(aes(y = gem_bladverlies_a, color = "Ja")) +
@@ -1846,33 +1847,363 @@ write_excel_csv2(tb_marginal, file = file.path(out, "trend_marginale_hellingen.c
 
 # Symptoomanalyse
 
+## Overzicht
 
 ```{r}
 #| label: setup-symptomen
 #| message: false
 #| warning: false
 
-df_sympt <- df_essymptoom |> 
-  mutate(boom_id = paste(proefvlak_nummer, boom_in_proefvlak_id, sep = "_"))
+bomen_in_steekproef <- df_es_eda |> 
+  filter(is.na(sterftejaar) | jaar <= sterftejaar) |> 
+  mutate(is_dood = ifelse(jaar < sterftejaar | is.na(sterftejaar), 0, 1))
 
-  
+tot_in_steekproef <- bomen_in_steekproef |> 
+  group_by(jaar) |> 
+  summarise(tot_n_essen = n_distinct(boom_id),
+            tot_plots = n_distinct(proefvlak_nummer),
+            aantal_dood = sum(is_dood, na.rm = TRUE))
+
+
+#Behou enkel het eerste jaar afgestorven en verwijder 2024
+df_sympt <- df_essymptoom |> 
+  filter(jaar != 2024) |> 
+  mutate(boom_id = paste(proefvlak_nummer, boom_in_proefvlak_id, sep = "_")) |> 
+  inner_join(bomen_in_steekproef |> select(boom_id, jaar, is_dood),
+            by = c("boom_id", "jaar"))
+
+
+library(dplyr)
+library(tidyr)
+
+# overzicht van bestaande symptomen en hun aantastingsplaats
+valid_symptoms <- df_sympt |> 
+  filter(symptoom != "no symptoms") |> 
+  distinct(symptoom_code, symptoom, aantasting)
+
+#data met alle geregistreerde symptomen
+obs_symptoms <- df_sympt |> 
+  filter(symptoom != "no symptoms", symptoomgraad != 0) |> 
+  select(jaar, boom_id, symptoom_code, symptoom, aantasting, symptoomgraad)
+
+#vervolledig de data met ook bomen zonder symptomen
+df_sympt_complete <- bomen_in_steekproef |> 
+  distinct(jaar, boom_id) |> 
+  crossing(valid_symptoms) |> 
+  left_join(obs_symptoms, 
+            by = c("jaar", "boom_id",
+                   "symptoom_code", "symptoom", "aantasting")) |> 
+  mutate( symptoomgraad = replace_na(symptoomgraad, "0"))
+
+df_sympt_complete_smry <- df_sympt_complete |> 
+  group_by(jaar, symptoom_code, symptoom, aantasting, symptoomgraad) |> 
+  summarise(aantal_bomen = n_distinct(boom_id), .groups = "drop_last") |> 
+  mutate(
+    tot_n_essen = sum(aantal_bomen),
+    aantal_met_spt = sum(aantal_bomen[symptoomgraad != 0]),
+    pct_of_all = aantal_bomen / tot_n_essen * 100,
+    pct_of_spt = if_else(symptoomgraad == 0 | aantal_met_spt == 0, NA_real_,
+                         aantal_bomen / aantal_met_spt * 100)) |> 
+  ungroup()
+
+ 
 ```
+
+
+### Symptomen
+
+
+```{r}
+#| label: tbl-tot-n-essen
+#| tbl-cap: "Totaal aantal esbomen per jaar in de steekproef.  Het aantal bomen wordt verminderd door een combinatie van dode bomen en niet-bemonsterde bomen"
+
+tb_tots <- tot_in_steekproef |> 
+  select(jaar,
+         "aantal bomen" = tot_n_essen,
+         "dit jaar gestorven" = aantal_dood,
+         "proefvlakken" = "tot_plots") 
+
+tb_tots |>  
+  kable(digits = 0) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_tots,
+                 file = file.path(out, "totaal_aantal_essen_per_jaar.csv"))
+
+```
+
+
+```{r}
+#| label: fig-tot-n-essen
+#| fig-cap: "Totaal aantal esbomen per jaar in de steekproef en het aantal dat in dat jaar gestorven is."
+
+ggplot(tb_tots, aes(x = jaar, y = `aantal bomen`)) +
+  geom_col(fill = "#1B9E77", alpha = 0.7) +
+  geom_col(fill = "#D95F02", alpha = 0.7, aes(y = `dit jaar gestorven`)) +
+  geom_text(aes(label = `aantal bomen`), vjust = -0.5, size = 3.5) +
+  scale_x_continuous(breaks = seq(2014, 2025, 1)) +
+  labs(
+    x = "Jaar",
+    y = "Aantal esbomen in de steekproef"
+  )
+
+ggsave(
+  filename = file.path(out, "totaal_aantal_essen_per_jaar.png"),
+  height = fig_height, width = fig_width
+)
+```
+
+
+
 
 ```{r}
 #| label: tbl-symptomen
 
 
-df_sympt |>
-  group_by(symptoom) |>
+tb_symp <- df_sympt |>
+  group_by(symptoom, aantasting, jaar) |>
   summarise(
     n_bomen = n_distinct(boom_id),
     n_proefvlakken = n_distinct(proefvlak_nummer),
     .groups = "drop"
   ) |>
-  arrange(desc(n_bomen)) |>
-  kable() |>
+  left_join(tot_n_essen_jaar, by = "jaar") |> 
+  mutate(pct_bomen = n_bomen / tot_n_essen * 100) |>
+  arrange(aantasting, desc(n_bomen), symptoom) |> 
+  select(aantasting, symptoom, jaar, pct_bomen) |> 
+  filter(symptoom != "no symptoms") |> 
+  arrange(jaar, aantasting, desc(pct_bomen)) |>
+  pivot_wider(names_from = jaar, values_from = pct_bomen, values_fill = 0) |> 
+  select(aantasting, symptoom, as.character(c(2014:2023,2025)))
+  
+tb_symp |>   
+  kable(digits = 1) |>
   kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_symp, file = file.path(out, "symptomen_per_jaar.csv"))
 
 ```
 
+### Symptoomoorzaken
+
+```{r}
+#| label: tbl-symptomen-oorzaken
+#| tbl-cap: "Symptomen en hun vermoedelijke oorzaken."
+
+df_oorz <- df_essymptoomoorzaak |> 
+  filter(jaar != 2024) |> 
+  group_by(oorzaaktype_code, oorzaaktype, jaar) |>
+  summarise(
+    n_bomen = n_distinct(boom_id),
+    n_proefvlakken = n_distinct(proefvlak_nummer),
+    .groups = "drop"
+  ) |> 
+  left_join(tot_n_essen_jaar, by = "jaar") |> 
+  mutate(pct_bomen = n_bomen / tot_n_essen * 100) |> 
+  select(oorzaaktype_code, oorzaaktype, jaar, pct_bomen) 
+
+tb_oorz <- df_oorz |> 
+  pivot_wider(names_from = jaar, values_from = pct_bomen, values_fill = 0) |> 
+  select(oorzaaktype_code, oorzaaktype, c(as.character(2014:2023,2025))) |> 
+  arrange(desc(`2014`))
+
+tb_oorz |>
+  kable(digits = 1) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+  
+write_excel_csv2(tb_oorz,
+                 file = file.path(out, "symptomen_oorzaken_per_jaar.csv"))
+
+
+```
+
+
+```{r}
+#| label: fig-symptomen-oorzaken
+#| fig-cap: "Percentage esbomen met een symptoomoorzaak per jaar (210: bladvreters, 220: houtboorders, 304:houtrotters, 308: essenziekte, 431: storm, 545: exploitatie)"
+
+ggplot(df_oorz |> 
+         filter(oorzaaktype_code %in% c(210,220,304,308,431,545)),
+       aes(x = jaar, y = pct_bomen, color = oorzaaktype_code)) +
+  geom_path(aes(group = oorzaaktype_code, color = oorzaaktype_code)) +
+  geom_point(aes(color = oorzaaktype_code), size = 2.5) +
+  scale_x_continuous(breaks = seq(2014, 2025, 1)) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(
+    x = "Jaar",
+    y = "Percentage bomen (%)",
+    color = "Oorzaaktype"
+  ) +
+  theme(legend.position = "bottom")
+
+```
+
+
+## Kroon- en taksterfte
+
+### Taksterfte
+
+```{r}
+#| label: tbl-taksterfte
+#| tbl-cap: "Percentage esbomen met taksterfte"
+
+df_es_complete <- bomen_in_steekproef |> 
+  distinct(jaar, boom_id) |> 
+  left_join(
+    df_es_eda |> select(jaar, boom_id, taksterfte),
+    by = c("jaar", "boom_id")
+  ) |> 
+  mutate(taksterfte = if_else(is.na(taksterfte) | taksterfte == "Geen symptomen",
+                              "geen",
+                              as.character(taksterfte)))
+
+
+tot_n_jaar <- df_es_eda |> 
+  group_by(jaar) |> 
+  summarise(tot_n_essen = n_distinct(boom_id))
+
+tb_taksterfte_long <- df_es_complete |> 
+  group_by(jaar, taksterfte) |> 
+  summarise(n_bomen = n_distinct(boom_id), .groups = "drop") |> 
+  left_join(tot_n_jaar, by = "jaar") |> 
+  mutate(pct_bomen = n_bomen / tot_n_essen * 100) |> 
+  select(-n_bomen) 
+
+tb_taksterfte <- tb_taksterfte_long|> 
+  pivot_wider(
+    names_from = taksterfte,
+    values_from = pct_bomen,
+    values_fill = 0
+  )
+
+
+tb_taksterfte |>
+  select(jaar, bomen = tot_n_essen, "<= 10%", "11 - 50%", "51 - 75%",
+         "76 - 99%", "100%") |> 
+  kable(digits = 1) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_taksterfte |> 
+                     select(jaar,
+                            bomen = tot_n_essen,
+                            "<= 10%", "11 - 50%", "51 - 75%", "76 - 99%", "100%"),
+                 file = file.path(out, "symptomen_taksterfte_per_jaar.csv"))
+
+
+```
+
+```{r}
+#| label: tbl-taksterfte-agg
+#| tbl-cap: "Percentage esbomen met taksterfte, samengevoegd in grotere categorieën (0–10%, 11–50%, 51–100%)."
+tb_taksterfte_agg <- tb_taksterfte |> 
+  transmute(jaar,
+            bomen = tot_n_essen,
+            "0-10%" = `geen` + `<= 10%`,
+            "11-50%" = `11 - 50%`, 
+            "51-100%" = `51 - 75%` + `76 - 99%` +  `100%`)
+    
+```
+
+
+```{r}
+#| label: fig-taksterfte
+#| fig-cap: "Percentage esbomen met taksterfte per jaar"
+
+flev <- c("geen", "<= 10%", "11 - 50%", "51 - 75%", "76 - 99%", "100%")
+
+ggplot(tb_taksterfte_long |> 
+         mutate(tot = sum(pct_bomen), .by = jaar) |> 
+         mutate(taksterfte = factor(taksterfte, levels = flev),
+                pct_bomen_corr = pct_bomen / tot * 100), 
+       aes(x = jaar, y = pct_bomen_corr, fill = taksterfte)) +
+  geom_col(position = position_stack(reverse = TRUE), alpha = 0.8) +
+  ylab("Percentage bomen (%)")
+
+
+```
+
+
+
+### Kroonsterfte
+
+```{r}
+#| label: tbl-kroonsterfte
+#| tbl-cap: "Percentage esbomen met symptoomgraad 1–3 van kroonsterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype."
+
+df_kroonsterfte <- df_sympt_complete_smry |> 
+  filter(symptoom_code == 14) |> 
+  select(jaar, symptoomgraad, aantasting, pct_of_all) 
+
+tb_kroonsterfte <- df_kroonsterfte |> 
+  pivot_wider(names_from = symptoomgraad,
+              values_from = pct_of_all,
+              values_fill = 0) |> 
+  arrange(aantasting, jaar)
+
+tb_kroonsterfte |>
+  kable(digits = 1) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_kroonsterfte,
+                 file = file.path(out, "symptomen_kroonsterfte_per_jaar.csv"))
+
+```
+
+
+
+```{r}
+#| label: fig-kroonsterfte
+#| fig-cap: "Percentage esbomen met taksterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype en symptoomgraad."
+
+colorvalues <- rev(c("#FF0000", "#FF8000", "#FFFF00",
+                     "#80FF00", "#00DD00", "#00FF80",
+                     "#0080FF", "#0000FF"))
+
+ggplot(df_kroonsterfte |> filter(aantasting != "top van de kroon / stam"),
+       aes(x = jaar, y = pct_of_all, color = symptoomgraad)) +
+  geom_col(aes(fill = symptoomgraad), position = "stack", alpha = 0.8) +
+  facet_wrap(~ aantasting) + 
+  scale_fill_manual(values =  colorvalues)  +
+  scale_color_manual(values = colorvalues) + 
+  scale_x_continuous(breaks = seq(2014, 2025,by = 3)) +
+  ylab("Percentage bomen (%)")
+ggsave(
+  filename = file.path(out, "symptomen_kroonsterfte_per_jaar.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
+
+```{r}
+#| label: fig-kroonsterfte-lijn
+#| fig-cap: "Percentage esbomen met taksterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype (exclusief top van de kroon / stam)."
+
+plotdata <- df_kroonsterfte |> 
+  filter(aantasting != "top van de kroon / stam") |> 
+  group_by(jaar, aantasting) |> 
+  summarise(pct_met_spt = sum(pct_of_all[symptoomgraad != 0]), .groups = "drop")
+
+
+ggplot(plotdata,
+       aes(x = jaar, y = pct_met_spt, color = aantasting)) +
+  geom_line() + 
+  ylab("percentage bomen met taksterfte")
+
+ggsave(
+  filename = file.path(out, "symptomen_kroonsterfte_per_jaar_lijn.png"),
+  height = fig_height, width = fig_width
+)
+
+
+```
+
+
+## Slijm
+
+## Necrose
+
+## Houtrot
+
+## Zaadzetting
 
