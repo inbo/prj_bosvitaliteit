@@ -484,6 +484,8 @@ tot_n_essen <- length(unique(df_es_eda$boom_id))
 tot_n_essen_jaar <- df_es_eda |> 
   group_by(jaar) |> 
   summarise(tot_n_essen = n_distinct(boom_id),
+            tot_n_essen_kept = n_distinct(boom_id[jaar <= sterftejaar | 
+                                                    is.na(sterftejaar)]),
             tot_plots = n_distinct(proefvlak_nummer)) |> 
   arrange(jaar)
 
@@ -2201,9 +2203,108 @@ ggsave(
 
 ## Slijm
 
+```{r}
+
+df_slijm <- df_sympt_complete |>
+  filter(symptoom == "slijm") |> 
+  select(symptoom, aantasting, jaar, symptoomgraad) |> 
+  mutate(aantasting = substring(aantasting, 1, 8),
+         aantasting = ifelse(aantasting == "stamdeel", "stam", aantasting),
+         aantasting = ifelse(aantasting == "stamvoet", "voet", aantasting),
+         aantasting = factor(aantasting,
+                             levels = c("voet", "stam"),
+                             labels = c("stamvoet (%)", "stam (%)")))
+
+tb_slijm <- df_slijm |> 
+  group_by(jaar, symptoomgraad, aantasting) |> 
+  summarise(aantal_bomen = n(), .groups = "drop") |> 
+  left_join(tot_n_essen_jaar, by = "jaar") |> 
+  mutate(pct_bomen = aantal_bomen / tot_n_essen_kept * 100) |> 
+  select(jaar, aantasting, symptoomgraad, pct_bomen)
+
+tb_slijm_pivot <- tb_slijm |>
+  group_by(jaar, aantasting) |> 
+  summarise(slijm_present = sum(pct_bomen[symptoomgraad != "0"]), 
+            .groups = "drop") |> 
+  pivot_wider(names_from = aantasting,
+              values_from = slijm_present,
+              values_fill = 0) |> 
+  arrange(jaar)
+
+tb_slijm_pivot |>
+  kable(digits = 1) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_slijm_pivot,
+                 file = file.path(out, "symptomen_slijm_per_jaar.csv"))
+
+```
+
+
+```{r}
+#| label: fig-slijm
+#| fig-cap: "Percentage esbomen met slijm"
+
+ggplot(tb_slijm_pivot |> 
+         pivot_longer(cols = c("stamvoet (%)", "stam (%)"),
+                      names_to = "aantasting",
+                      values_to = "pct_bomen"),
+       aes(x = jaar, y = pct_bomen, color = aantasting)) +
+  geom_line() +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = seq(2014, 2025, by = 1)) +
+  labs(
+    x = "jaar",
+    y = "percentage bomen (%)",
+    color = "Aantasting"
+  ) 
+
+ggsave(
+  filename = file.path(out, "symptomen_slijm_per_jaar.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
+
+```{r}
+#| label: fig-slijm-stacked
+#| fig-cap: "Percentage esbomen met slijm, opgesplitst naar symptoomgraad en aantastingstype."
+
+ggplot(tb_slijm, aes(x = jaar, y = pct_bomen, fill = symptoomgraad)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = inbo_palette()[c(5,4,6,2,3)]) +
+  facet_wrap(~ aantasting) +
+  ylab("percentage bomen met slijmvorming")
+
+ggsave(
+  filename = file.path(out, "symptomen_slijm_per_jaar_stacked.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
+
 ## Necrose
+
+uit esdata
+- tabel aandeel met necrose
+- lijnfiguur aandeel met necrose
+- stacked per symptoomgraad
 
 ## Houtrot
 
-## Zaadzetting
+uit symptomen
+- tabel met aadeel bomen met rot
+- lijnfiguur met aandeel bomen met rot
+- stacked per symptoomgraad
+
+## Zaadzetting 
+
+6.6
+
+uit esdata
+- tabelmet alle symptoomgraden
+- stacked met hoeveelheid zaad
+- stacked met hoeveelheid zaad en zaadleeftijd
 
