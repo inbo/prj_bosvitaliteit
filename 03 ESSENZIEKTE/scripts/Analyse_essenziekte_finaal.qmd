@@ -100,9 +100,10 @@ bladverlies_levels_ord <- c("1 0-10",
                             "5 100")
 
 
-
+inbokleuren <- inbo_palette()
 colorscale_es5 <- c("red", "orange", "gold", "green4", "blue")
-inbokleuren <- suppressMessages(inbo_palette())
+colorscale_es5 <- inbo_palette()[c(3, 2, 6, 4, 5)]
+colorscale_es8 <- inbo_palette()[(c(7,3,2,6,9,8,5,1))]
 
 leeftijden_es <- c(">= 20 en <= 59",
                    ">= 60",
@@ -685,7 +686,7 @@ ggplot(plotdata, aes(x = jaar, y = percentage, fill = bladverliesklasse)) +
   geom_col(position = position_stack(reverse = TRUE), stat = "identity") +
   geom_text(y = 100, aes(label = totaal), vjust = -0.5) +
   scale_fill_manual(
-    values = rev(colorscale_es5),
+    values = rev(colorscale_es5 ),
     name = "Bladverliesklasse (%)",
     labels = c("0-10%", "11-25%", "26-60%", "60-99%", "100%")
   ) +
@@ -756,7 +757,7 @@ write_excel_csv2(
 
 
 ```{r}
-#| label: fig-gemiddeld-bladverlies
+#| label: fig-gemiddeld-bladverlies2
 #| fig-cap: "Jaarlijkse evolutie van het gemiddeld bladverlies per proefvlak."
 
 plotdata <- df_es_eda |> 
@@ -941,7 +942,7 @@ df_klassen <- df_es_trend |>
 ggplot(df_klassen, aes(x = jaar, y = pct, fill = bladverliesklasse_ord)) +
   geom_col(position = position_stack(reverse = TRUE)) +
   scale_x_continuous(breaks = 2014:2025) +
-  scale_fill_manual(values = c("darkblue", "darkgreen", "gold", "orange", "red3")) +
+  scale_fill_manual(values = rev(colorscale_es5)) +
   labs(
     title = "Evolutie van de Europese bladverliesklassen bij essen (2014–2025)",
     subtitle = "Inclusief reeds afgestorven bomen (klasse 4 = 100%) in de opvolgingsproefvlakken",
@@ -975,7 +976,8 @@ tb_markov <- df_es_trend |>
   mutate(pct = round(n / sum(n) * 100, 1)) |>
   ungroup() |>
   select(-n) |>
-  pivot_wider(names_from = Volgende_klasse, values_from = pct, values_fill = 0) |> 
+  pivot_wider(names_from = Volgende_klasse, values_from = pct, values_fill = 0) |>
+  rename("Huidige klasse" = "Huidige_klasse") |>
   select(1,2,3,4,6,5) 
 
 tb_markov|> 
@@ -1142,7 +1144,7 @@ checks <- tibble(
 kable(checks) |>
   kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
 
-write_excel_csv2(checks, file = file.path(out, "trend_datachecks.csv")
+write_excel_csv2(checks, file = file.path(out, "trend_datachecks.csv"))
 ```
 
 ### Meetinspanning per jaar, 2024-anomalie en opvolging na 99%
@@ -1176,8 +1178,7 @@ write_excel_csv2(tb_ovz, file = file.path(out, "trend_jaarlijks_overzicht.csv"))
 ``` {r}
 #| label: fig-verdeling-bladverlies
 #| fig-cap: "Verdeling van bladverlies na hercodering (2 en 3 naar 5%), met onderscheid tussen standaard 5%-stappen, 99% (zwaar beschadigd, levend) en 100% (dood)."
-#| fig-width: !expr fig_width
-#| fig-height: !expr fig_heigth
+
 
 df_es |>
   mutate(
@@ -1191,9 +1192,9 @@ df_es |>
   geom_bar(width = 3.5) +
   scale_fill_manual(
     values = c(
-      "Standaard 5%-stap (levend)" = "#4E79A7",
-      "99% (zwaar beschadigd, levend)" = "#F28E2B",
-      "100% (dood, daarna verwijderd)" = "#E15759"
+      "Standaard 5%-stap (levend)" = colorscale_es5[5],
+      "99% (zwaar beschadigd, levend)" = colorscale_es5[2],
+      "100% (dood, daarna verwijderd)" = colorscale_es5[1]
     )
   ) +
   labs(
@@ -1279,7 +1280,9 @@ vif_dr <- as.data.frame(car::vif(lm_zonder_dr)) |>
 
 tb_vif <- bind_rows(vif_tex, vif_dr) |>
   select(Model, Variabele, Df, GVIF, GVIF_adj) |>
-  mutate(across(c(GVIF, GVIF_adj), ~ round(.x, 2))) |>
+  mutate(across(c(GVIF, GVIF_adj), ~ round(.x, 2)))
+
+tb_vif |>
   kable(
     caption = paste0(
       "Volledige designmatrix: ", ncol(X_full), " kolommen maar rang = ", rang_full,
@@ -1288,9 +1291,7 @@ tb_vif <- bind_rows(vif_tex, vif_dr) |>
       ", water × drainage = ", round(cramers_v(df_plots$waterbeschikbaarheid, df_plots$drainagegroep), 3),
       ", water × textuur = ", round(cramers_v(df_plots$waterbeschikbaarheid, df_plots$textuurgroep), 3), "."
     )
-  )
-
-tb_vif |>
+  ) |> 
   kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
 
 write_excel_csv2(tb_vif, file = file.path(out, "trend_multicollineariteit.csv"))
@@ -1303,8 +1304,6 @@ De designmatrix is rangedeficient doordat overige drainage en overige textuur ex
 ``` {r}
 #| label: fig-omtrek-standplaats
 #| fig-cap: "Verdeling van de startomtrek (cm) per boom volgens waterbeschikbaarheid, drainagegroep en textuurgroep."
-#| fig-width: !expr fig_width
-#| fig-height: !expr fig_heigth
 
 df_bomen |>
   pivot_longer(
@@ -1329,8 +1328,6 @@ ggsave(
 ``` {r}
 #| label: fig-ruwe-trends
 #| fig-cap: "Ruwe jaarlijkse gemiddelden van bladverlies voor alle bomen (incl. sterftejaar 100%) versus enkel levende bomen (< 100%, incl. 99%), opgesplitst naar waterbeschikbaarheid."
-#| fig-width: !expr fig_width
-#| fig-height: !expr fig_heigth
 
 bind_rows(
   df_es |> mutate(Subset = "Alle bomen (incl. 100% sterftejaar)"),
@@ -1342,7 +1339,8 @@ bind_rows(
   stat_summary(fun = mean, geom = "point", size = 2.2) +
   facet_wrap(~ Subset) +
   scale_x_continuous(breaks = seq(2014, 2025, 2)) +
-  scale_color_manual(values = c("droog" = "#D95F02", "nat" = "#1B9E77")) +
+  scale_color_manual(values = c("droog" = colorscale_es5[1],
+                                "nat" = colorscale_es5[5])) +
   labs(
     x = "Jaar",
     y = "Bladverlies (%)",
@@ -1606,8 +1604,6 @@ op eventuele afwijkingen van de modelveronderstellingen.
 ``` {r}
 #| label: fig-dharma-diagnostiek
 #| fig-cap: "DHARMa residudiagnostiek voor het niet-lineaire Ordered Beta spline-model zonder 2024."
-#| fig-width: !expr fig_width
-#| fig-height: !expr fig_heigth
 
 set.seed(2026)
 sim_res_ns <- simulateResiduals(m_ord_ns_no2024, n = 500)
@@ -1634,7 +1630,8 @@ test_label <- sprintf(
 # 3. Left panel: QQ-plot
 p_qq <- ggplot(df_dharma, aes(x = expected, y = observed)) +
   geom_point(alpha = 0.35, size = 1.2) +
-  geom_abline(slope = 1, intercept = 0, color = "#E15759", linewidth = 0.8) +
+  geom_abline(slope = 1, intercept = 0, color = colorscale_es5[1],
+              linewidth = 0.8) +
   annotate(
     "text", x = 0.03, y = 0.97, label = test_label,
     hjust = 0, vjust = 1, size = 3.2
@@ -1668,7 +1665,7 @@ p_qq + p_res
 
 ggsave(p_qq + p_res,
        filename = file.path(out, "trend_dharma_diagnostiek.png"),
-       height = fig_height, width = fig_width))
+       height = fig_height, width = fig_width)
 
 
 ```
@@ -1683,8 +1680,6 @@ en er is geen duidelijke trend in de residuals over de voorspelde waarden of de 
 ``` {r}
 #| label: fig-gemodelleerde-trends
 #| fig-cap: "Gemodelleerd gemiddeld bladverlies (%) met 95%-betrouwbaarheidsintervallen over 2014–2025 per waterbeschikbaarheid (bij gemiddelde startomtrek): lineair (alle jaren), niet-lineaire spline (zonder 2024) en enkel levende bomen."
-#| fig-width: !expr fig_width
-#| fig-height: !expr fig_heigth
 
 grid_nieuw <- datagrid(
   model = m_ord_water,
@@ -1718,8 +1713,10 @@ bind_rows(pred_ord, pred_ns, pred_lev) |>
   facet_wrap(~ Model) +
   scale_x_continuous(breaks = seq(2014, 2025, 2)) +
   scale_y_continuous(limits = c(0, 100)) +
-  scale_color_manual(values = c("droog" = "#D95F02", "nat" = "#1B9E77")) +
-  scale_fill_manual(values = c("droog" = "#D95F02", "nat" = "#1B9E77")) +
+  scale_color_manual(values = c("droog" = colorscale_es5[1],
+                                "nat" = colorscale_es5[5])) +
+  scale_fill_manual(values = c("droog" = colorscale_es5[1],
+                                "nat" = colorscale_es5[5])) +
   labs(
     x = "Jaar",
     y = "Voorspeld bladverlies (%)",
@@ -1737,8 +1734,6 @@ ggsave(
 ``` {r}
 #| label: fig-trends-omtrekklassen
 #| fig-cap: "Gemodelleerd bladverlies (%) met 95%-betrouwbaarheidsintervallen per jaar voor vijf startomtrekklassen (0,5–2,5 m), opgesplitst naar waterbeschikbaarheid (model m_ord_water)."
-#| fig-width: !expr fig_width
-#| fig-height: !expr fig_heigth
 
 # Omtrekklassen in meter omrekenen naar de omtrek_z-schaal (omtrek_start staat in cm)
 omtrek_m_vals <- c(0.5, 1.0, 1.5, 2.0, 2.5)
@@ -1917,7 +1912,7 @@ df_sympt_complete_smry <- df_sympt_complete |>
 
 ```{r}
 #| label: tbl-tot-n-essen
-#| tbl-cap: "Totaal aantal esbomen per jaar in de steekproef.  Het aantal bomen wordt verminderd door een combinatie van dode bomen en niet-bemonsterde bomen"
+#| tbl-cap: "Totaal aantal essen per jaar in de steekproef.  Het aantal bomen wordt verminderd door een combinatie van dode bomen en niet-bemonsterde bomen"
 
 tb_tots <- tot_in_steekproef |> 
   select(jaar,
@@ -1937,16 +1932,16 @@ write_excel_csv2(tb_tots,
 
 ```{r}
 #| label: fig-tot-n-essen
-#| fig-cap: "Totaal aantal esbomen per jaar in de steekproef en het aantal dat in dat jaar gestorven is."
+#| fig-cap: "Totaal aantal essen per jaar in de steekproef en het aantal dat in dat jaar gestorven is."
 
 ggplot(tb_tots, aes(x = jaar, y = `aantal bomen`)) +
-  geom_col(fill = "#1B9E77", alpha = 0.7) +
-  geom_col(fill = "#D95F02", alpha = 0.7, aes(y = `dit jaar gestorven`)) +
+  geom_col(fill = colorscale_es5[5], alpha = 0.7) +
+  geom_col(fill = colorscale_es5[1], alpha = 0.7, aes(y = `dit jaar gestorven`)) +
   geom_text(aes(label = `aantal bomen`), vjust = -0.5, size = 3.5) +
   scale_x_continuous(breaks = seq(2014, 2025, 1)) +
   labs(
     x = "Jaar",
-    y = "Aantal esbomen in de steekproef"
+    y = "Aantal essen in de steekproef"
   )
 
 ggsave(
@@ -2022,7 +2017,7 @@ write_excel_csv2(tb_oorz,
 
 ```{r}
 #| label: fig-symptomen-oorzaken
-#| fig-cap: "Percentage esbomen met een symptoomoorzaak per jaar (210: bladvreters, 220: houtboorders, 304:houtrotters, 308: essenziekte, 431: storm, 545: exploitatie)"
+#| fig-cap: "Percentage essen met een symptoomoorzaak per jaar (210: bladvreters, 220: houtboorders, 304:houtrotters, 308: essenziekte, 431: storm, 545: exploitatie)"
 
 ggplot(df_oorz |> 
          filter(oorzaaktype_code %in% c(210,220,304,308,431,545)),
@@ -2047,7 +2042,7 @@ ggplot(df_oorz |>
 
 ```{r}
 #| label: tbl-taksterfte
-#| tbl-cap: "Percentage esbomen met taksterfte"
+#| tbl-cap: "Percentage essen met taksterfte"
 
 df_es_complete <- bomen_in_steekproef |> 
   distinct(jaar, boom_id) |> 
@@ -2096,7 +2091,7 @@ write_excel_csv2(tb_taksterfte |>
 
 ```{r}
 #| label: tbl-taksterfte-agg
-#| tbl-cap: "Percentage esbomen met taksterfte, samengevoegd in grotere categorieën (0–10%, 11–50%, 51–100%)."
+#| tbl-cap: "Percentage essen met taksterfte, samengevoegd in grotere categorieën (0–10%, 11–50%, 51–100%)."
 tb_taksterfte_agg <- tb_taksterfte |> 
   transmute(jaar,
             bomen = tot_n_essen,
@@ -2109,7 +2104,7 @@ tb_taksterfte_agg <- tb_taksterfte |>
 
 ```{r}
 #| label: fig-taksterfte
-#| fig-cap: "Percentage esbomen met taksterfte per jaar"
+#| fig-cap: "Percentage essen met taksterfte per jaar"
 
 flev <- c("geen", "<= 10%", "11 - 50%", "51 - 75%", "76 - 99%", "100%")
 
@@ -2119,6 +2114,7 @@ ggplot(tb_taksterfte_long |>
                 pct_bomen_corr = pct_bomen / tot * 100), 
        aes(x = jaar, y = pct_bomen_corr, fill = taksterfte)) +
   geom_col(position = position_stack(reverse = TRUE), alpha = 0.8) +
+  scale_fill_manual(values = c(rev(colorscale_es5), inbo_palette()[7])) +
   ylab("Percentage bomen (%)")
 
 
@@ -2130,7 +2126,7 @@ ggplot(tb_taksterfte_long |>
 
 ```{r}
 #| label: tbl-kroonsterfte
-#| tbl-cap: "Percentage esbomen met symptoomgraad 1–3 van kroonsterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype."
+#| tbl-cap: "Percentage essen met symptoomgraad 1–3 van kroonsterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype."
 
 df_kroonsterfte <- df_sympt_complete_smry |> 
   filter(symptoom_code == 14) |> 
@@ -2155,11 +2151,9 @@ write_excel_csv2(tb_kroonsterfte,
 
 ```{r}
 #| label: fig-kroonsterfte
-#| fig-cap: "Percentage esbomen met taksterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype en symptoomgraad."
+#| fig-cap: "Percentage essen met taksterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype en symptoomgraad."
 
-colorvalues <- rev(c("#FF0000", "#FF8000", "#FFFF00",
-                     "#80FF00", "#00DD00", "#00FF80",
-                     "#0080FF", "#0000FF"))
+colorvalues <- rev(colorscale_es8)
 
 ggplot(df_kroonsterfte |> filter(aantasting != "top van de kroon / stam"),
        aes(x = jaar, y = pct_of_all, color = symptoomgraad)) +
@@ -2179,7 +2173,7 @@ ggsave(
 
 ```{r}
 #| label: fig-kroonsterfte-lijn
-#| fig-cap: "Percentage esbomen met taksterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype (exclusief top van de kroon / stam)."
+#| fig-cap: "Percentage essen met taksterfte (symptoomcode 14) per jaar, opgesplitst naar aantastingstype (exclusief top van de kroon / stam)."
 
 plotdata <- df_kroonsterfte |> 
   filter(aantasting != "top van de kroon / stam") |> 
@@ -2243,7 +2237,7 @@ write_excel_csv2(tb_slijm_pivot,
 
 ```{r}
 #| label: fig-slijm
-#| fig-cap: "Percentage esbomen met slijm"
+#| fig-cap: "Percentage essen met slijm"
 
 ggplot(tb_slijm_pivot |> 
          pivot_longer(cols = c("stamvoet (%)", "stam (%)"),
@@ -2269,11 +2263,11 @@ ggsave(
 
 ```{r}
 #| label: fig-slijm-stacked
-#| fig-cap: "Percentage esbomen met slijm, opgesplitst naar symptoomgraad en aantastingstype."
+#| fig-cap: "Percentage essen met slijm, opgesplitst naar symptoomgraad en aantastingstype."
 
 ggplot(tb_slijm, aes(x = jaar, y = pct_bomen, fill = symptoomgraad)) +
   geom_col(position = position_stack(reverse = TRUE)) +
-  scale_fill_manual(values = inbo_palette()[c(5,4,6,2,3)]) +
+  scale_fill_manual(values = rev(colorscale_es5)) +
   facet_wrap(~ aantasting) +
   ylab("percentage bomen met slijmvorming")
 
@@ -2287,17 +2281,202 @@ ggsave(
 
 ## Necrose
 
-uit esdata
-- tabel aandeel met necrose
-- lijnfiguur aandeel met necrose
-- stacked per symptoomgraad
+
+```{r}
+#| label: tbl-necrose
+#| tbl-cap: "Percentage essen met necrose (symptoomcode 16) per jaar, opgesplitst naar aantastingstype en symptoomgraad."
+
+#necrose in hoofddataset (niet gebruikt?)
+df_es_necrose <- bomen_in_steekproef |> 
+  distinct(jaar, boom_id) |> 
+  left_join(
+    df_es_eda |> select(jaar, boom_id, necrose),
+    by = c("jaar", "boom_id")
+  ) |> 
+  mutate(necrose = if_else(is.na(necrose) | necrose == "Geen necrose",
+                              "geen",
+                              as.character(necrose)))
+
+#necrose in symptoomdataset
+df_essymp_necrose <- df_sympt_complete |> 
+  filter(symptoom_code == 16) |> 
+  transmute(jaar, boom_id, symptoomgraad, symptoom, aantasting) |> 
+  group_by(jaar, aantasting, symptoomgraad) |> 
+  summarise(n_bomen = n_distinct(boom_id), .groups = "drop") |>
+  left_join(tot_n_essen_jaar, by = "jaar") |>
+  mutate(pct_bomen = n_bomen / tot_n_essen_kept * 100, 
+         aantasting2 = factor(aantasting, 
+                             levels = c("stamvoet en geëxposeerde wortels", 
+                                        "stamdeel onder de kroon",
+                                        "zware takken (diameter >= 10 cm)",
+                                        "takken (diameter >=2 en <10 cm)", 
+                                        "twijgen (diameter < 2 cm)"), 
+                             labels = c("stamvoet",
+                                        "stam",
+                                        "zware takken",
+                                        "takken",
+                                        "twijgen")))
+
+
+
+tb_necrose <- df_essymp_necrose |> 
+  select(jaar, aantasting2, symptoomgraad, pct_bomen) |> 
+  group_by(jaar, aantasting2) |> 
+  summarise(necrose_aanwezig = sum(pct_bomen[symptoomgraad != "0"]),
+            .groups = "drop") |> 
+  pivot_wider(
+    names_from = aantasting2,
+    values_from = necrose_aanwezig,
+    values_fill = 0
+  )
+
+
+tb_necrose |>
+  kable(digits = 1) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_necrose,
+                 file = file.path(out, "symptomen_necrose_per_jaar.csv"))
+
+```
+
+
+
+```{r}
+#| label: fig-necrose
+#| fig-cap: "Percentage essen met necrose (symptoomcode 16) per jaar, opgesplitst naar aantastingstype." 
+
+
+ggplot(df_essymp_necrose |> 
+         group_by(jaar, aantasting) |>
+         summarise(pct_bomen = sum(pct_bomen[symptoomgraad != "0"]),
+                   .groups = "drop"),
+       aes(x = jaar, y = pct_bomen, color = aantasting)) +
+  geom_line() +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = seq(2014, 2025, by = 1)) +
+  labs(
+    x = "jaar",
+    y = "percentage bomen (%)",
+    color = "Aantasting"
+  )
+  
+ggsave(
+  filename = file.path(out, "symptomen_necrose_per_jaar.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
+
+```{r}
+#| label: fig-necrose-stacked
+#| fig-cap: "Percentage essen met necrose (symptoomcode 16) per jaar, opgesplitst naar symptoomgraad en aantastingstype."
+
+  
+ggplot(data = df_essymp_necrose |> filter(aantasting2 == "stamvoet"),
+       mapping = aes(x = jaar, y = pct_bomen, fill = symptoomgraad)) +
+  geom_col(position = position_stack(reverse = TRUE), alpha = 0.8) +
+  facet_wrap(~ aantasting) +
+  scale_fill_manual(values = c(rev(colorscale_es5),inbo_palette()[7])) +
+  ylab("percentage bomen met necrose") 
+  
+
+```
+
 
 ## Houtrot
 
-uit symptomen
-- tabel met aadeel bomen met rot
-- lijnfiguur met aandeel bomen met rot
-- stacked per symptoomgraad
+
+```{r}
+#| label: tbl-houtrot
+#| tbl-cap: "Percentage essen met houtrot (symptoomcode 20) per jaar, opgesplitst naar aantastingstype en symptoomgraad."
+
+#houtrot in symptoomdataset
+df_essymp_houtrot <- df_sympt_complete |> 
+  filter(symptoom_code == 20) |> 
+  transmute(jaar, boom_id, symptoomgraad, symptoom, aantasting) |> 
+  group_by(jaar, aantasting, symptoomgraad) |> 
+  summarise(n_bomen = n_distinct(boom_id), .groups = "drop") |>
+  left_join(tot_n_essen_jaar, by = "jaar") |>
+  mutate(pct_bomen = n_bomen / tot_n_essen_kept * 100, 
+         aantasting2 = factor(aantasting, 
+                             levels = c("stamvoet en geëxposeerde wortels", 
+                                        "stamdeel onder de kroon"), 
+                             labels = c("stamvoet (%)",
+                                        "stam (%)")))
+
+
+
+tb_houtrot <- df_essymp_houtrot |> 
+  select(jaar, aantasting2, symptoomgraad, pct_bomen, N = tot_n_essen_kept) |> 
+  group_by(jaar, N, aantasting2) |> 
+  summarise(houtrot_aanwezig = sum(pct_bomen[symptoomgraad != "0"]),
+            .groups = "drop") |> 
+  pivot_wider(
+    names_from = aantasting2,
+    values_from = houtrot_aanwezig,
+    values_fill = 0
+  )
+
+
+tb_houtrot |>
+  kable(digits = 1) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_houtrot,
+                 file = file.path(out, "symptomen_houtrot_per_jaar.csv"))
+
+```
+
+
+
+```{r}
+#| label: fig-houtrot
+#| fig-cap: "Percentage essen met houtrot (symptoomcode 20) per jaar, opgesplitst naar aantastingstype." 
+
+
+ggplot(df_essymp_houtrot |> 
+         group_by(jaar, aantasting) |>
+         summarise(pct_bomen = sum(pct_bomen[symptoomgraad != "0"]),
+                   .groups = "drop"),
+       aes(x = jaar, y = pct_bomen, color = aantasting)) +
+  geom_line() +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = seq(2014, 2025, by = 1)) +
+  labs(
+    x = "jaar",
+    y = "percentage bomen (%)",
+    color = "Aantasting"
+  )
+  
+ggsave(
+  filename = file.path(out, "symptomen_houtrot_per_jaar.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
+
+```{r}
+#| label: fig-houtrot-stacked
+#| fig-cap: "Percentage essen met houtrot (symptoomcode 20) per jaar, opgesplitst naar symptoomgraad en aantastingstype."
+
+  
+ggplot(data = df_essymp_houtrot |> filter(aantasting2 == "stamvoet (%)"),
+       mapping = aes(x = jaar, y = pct_bomen, fill = symptoomgraad)) +
+  geom_col(position = position_stack(reverse = TRUE), alpha = 0.8) +
+  facet_wrap(~aantasting) +
+  scale_fill_manual(values = c(rev(colorscale_es5),inbo_palette()[7])) +
+  ylab("percentage bomen met houtrot") 
+  
+ggsave(
+  filename = file.path(out, "symptomen_houtrot_per_jaar_stacked.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
 
 ## Zaadzetting 
 
@@ -2308,3 +2487,95 @@ uit esdata
 - stacked met hoeveelheid zaad
 - stacked met hoeveelheid zaad en zaadleeftijd
 
+```{r}
+#| label: tbl-zaadzetting
+#| tbl-cap: "Percentage essen met zaadzetting  per jaar."
+
+df_es_zaad <- bomen_in_steekproef |> 
+  distinct(jaar, boom_id) |> 
+  left_join(
+    df_es_eda |> select(jaar, boom_id,
+                        zaadzetting_code, zaadzetting, 
+                        zaadleeftijd_code, zaadleeftijd),
+    by = c("jaar", "boom_id")
+  ) |> 
+  mutate(zaadzetting2 = factor(zaadzetting_code, 
+                               levels = c(0, 1, 2, 3),
+                               labels = c("0 - geen",
+                                          "1 - licht",
+                                          "2 - matig",
+                                          "3 - sterk")),
+         zaadleeftijd2 = factor(zaadleeftijd_code, 
+                                levels = c(0, 1, 2, 3),
+                                labels = c("0 - geen",
+                                           "1 - vers",
+                                           "2 - oud",
+                                           "3 - vers + oud"))) |> 
+  group_by(jaar, zaadzetting2, zaadleeftijd2) |> 
+  summarise(n_bomen = n_distinct(boom_id), .groups = "drop") |> 
+  left_join(tot_n_essen_jaar, by = "jaar") |>
+  mutate(pct_bomen = n_bomen / tot_n_essen_kept * 100)
+
+df_zaadzetting_no_lftd <- df_es_zaad |> 
+  group_by(jaar, tot_n_essen_kept, zaadzetting2) |> 
+  summarise(pct_bomen = sum(pct_bomen), .groups = "drop")
+
+tb_zaadzetting <- df_zaadzetting_no_lftd |> 
+  pivot_wider(names_from = zaadzetting2,
+              values_from = pct_bomen,
+              values_fill = 0) |> 
+  mutate("totaal (1-3)" = `1 - licht` + `2 - matig` + `3 - sterk`,
+         "matig tot sterk (2-3)" = `2 - matig` + `3 - sterk`) |> 
+  rename(N = "tot_n_essen_kept") |>
+  arrange(jaar)
+
+
+tb_zaadzetting |>
+  kable(digits = 1) |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+
+write_excel_csv2(tb_zaadzetting,
+                 file = file.path(out, "symptomen_zaadzetting_per_jaar.csv"))
+
+
+```
+
+```{r}
+#| label: fig-zaadzetting-stacked
+#| fig-cap: "Percentage essen met zaadzetting per jaar, opgesplitst per klasse"
+
+ggplot(df_zaadzetting_no_lftd,
+       aes(x = jaar, y = pct_bomen, fill = zaadzetting2)) +
+  geom_col(position = position_stack(reverse = TRUE), alpha = 0.8) +
+  scale_fill_manual(values = rev(colorscale_es5[-3])) +
+  labs(y = "percentage bomen met zaadzetting",
+       fill = "Zaadzetting")
+
+ggsave(
+  filename = file.path(out, "symptomen_zaadzetting_per_jaar_stacked.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
+
+```{r}
+
+ggplot(df_es_zaad |> filter(zaadzetting2 != "0 - geen"),
+       aes(x = jaar, y = n_bomen, fill = zaadleeftijd2)) +
+  geom_col(position = position_stack(reverse = TRUE), alpha = 0.8) +
+  facet_wrap(~ zaadzetting2)  +
+  scale_fill_manual(values = rev(colorscale_es5[-3])) +
+  labs(y = "aantal bomen met zaadzetting",
+       fill = "Zaadleeftijd")
+  
+ggsave(
+  filename = file.path(out, "symptomen_zaadzetting_per_jaar_stacked_zaadleeftijd.png"),
+  height = fig_height, width = fig_width
+)
+
+```
+
+# Conclusies
+
+Over de periode 2014–2025 wordt de evolutie van het bladverlies bij es voornamelijk bepaald door de waterbeschikbaarheid van de standplaats en de startomtrek van de boom, terwijl drainage- en textuurgroep geen bijkomende verklarende waarde bieden. Op natte proefvlakken ligt het bladverlies bij de start al significant hoger dan op droge proefvlakken (~33% tegenover ~24% in 2014) en neemt het bovendien significant sneller toe over de tijd ($p = 0{,}009$), terwijl de lineaire stijging op droge proefvlakken beperkt en niet statistisch significant blijft ($p = 0{,}200$). Dikkere bomen vertonen een duidelijk grotere weerbaarheid: zij gaan zowel trager achteruit in kroonconditie ($p = 0{,}018$) als met een sterk verlaagd jaarlijks sterfterisico ($p < 0{,}001$ zonder 2024). Deze patronen zijn volledig robuust voor het weglaten van het onvolledige meetjaar 2024 en blijven ook overeind wanneer enkel levende bomen ($< 100\%$, inclusief $99\%$) worden beschouwd, wat bevestigt dat het om een reële achteruitgang van de kroonconditie gaat en niet louter om een sterfte-effect. Tot slot toont de betere fit van het niet-lineaire spline-model ($\Delta\text{AIC} \approx 25$) aan dat deze achteruitgang niet strikt lineair verloopt, maar in tempo varieert doorheen de meetperiode.
